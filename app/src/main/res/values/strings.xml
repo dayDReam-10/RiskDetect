@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">RiskDetect</string>
+    <string name="loading">Loading native layer&#8230;</string>
+</resources>
+

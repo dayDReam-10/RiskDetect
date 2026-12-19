@@ -1,0 +1,62 @@
+# IDE and machine-local configuration
+*.iml
+.gradle/
+.idea/
+local.properties
+*.jks
+*.keystore
+*.p12
+
+# Build directories
+.cxx/
+.externalNativeBuild/
+build/
+captures/
+
+# Compiled native code and debug symbols
+*.o
+*.obj
+*.lo
+*.a
+*.la
+*.lib
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+/injector
+*.elf
+*.axf
+*.ko
+*.pdb
+*.dSYM/
+*.gcda
+*.gcno
+*.hprof
+*.core
+*.dmp
+
+# Android and JVM build products
+*.apk
+*.ap_
+*.aab
+*.idsig
+*.dex
+*.class
+*.aar
+
+# Archives and disk images
+*.zip
+*.jar
+!/gradle/wrapper/gradle-wrapper.jar
+*.img
+*.bin
+
+# Logs and editor/OS junk
+*.log
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
