@@ -1,4 +1,5 @@
 #include "SpawnGate.h"
+#include "../injector/remote_inject.h"
 
 #include <asm/ptrace.h>
 #include <dirent.h>
@@ -67,7 +68,7 @@ void Log(const char* format, ...) {
 }
 
 // Only positive decimal /proc entries are PIDs; names such as "sys" are skipped.
-bool IsNumericName(const char* name) {
+bool IsNumber(const char* name) {
     if (name == nullptr || *name == '\0') {
         return false;
     }
@@ -79,9 +80,9 @@ bool IsNumericName(const char* name) {
     return true;
 }
 
-// Reads a small proc/sysfs text file. NUL padding in cmdline is harmless because
+// Reads a short proc/sysfs text file. NUL padding in cmdline is harmless because
 // assigning the buffer to std::string stops at the first NUL byte.
-bool ReadSmallFile(const char* path, std::string* output) {
+bool ReadText(const char* path, std::string* output) {
     FILE* file = std::fopen(path, "r");
     if (file == nullptr) {
         return false;
@@ -103,7 +104,7 @@ std::string ReadComm(pid_t pid) {
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/%d/comm", pid);
     std::string value;
-    return ReadSmallFile(path, &value) ? value : std::string();
+    return ReadText(path, &value) ? value : std::string();
 }
 
 // Original argv[0]. ART may rename the zygote's main thread to "main", while
@@ -112,7 +113,7 @@ std::string ReadCmdlineName(pid_t pid) {
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
     std::string value;
-    return ReadSmallFile(path, &value) ? value : std::string();
+    return ReadText(path, &value) ? value : std::string();
 }
 
 // SELinux context of the process, logged as evidence of the domain transition.
@@ -120,7 +121,7 @@ std::string ReadContext(pid_t pid) {
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/%d/attr/current", pid);
     std::string value;
-    return ReadSmallFile(path, &value) ? value : std::string("unavailable");
+    return ReadText(path, &value) ? value : std::string("unavailable");
 }
 
 // Reads the effective UID, seccomp mode and parent PID from /proc/<pid>/status.
@@ -172,7 +173,7 @@ pid_t FindZygote64() {
     pid_t first = -1;
     pid_t fromInit = -1;
     while (dirent* entry = readdir(directory)) {
-        if (!IsNumericName(entry->d_name)) {
+        if (!IsNumber(entry->d_name)) {
             continue;
         }
         const pid_t pid = static_cast<pid_t>(std::strtol(entry->d_name, nullptr, 10));
@@ -395,13 +396,16 @@ const char* ToString(GateResult result) {
             return "TIMEOUT";
         case GateResult::CleanupFailed:
             return "CLEANUP_FAILED";
+        case GateResult::InjectFailed:
+            return "INJECT_FAILED";
     }
     return "UNKNOWN";
 }
 
-GateResult ObserveSpawn(uid_t targetUid, const std::string& processName, int timeoutMs) {
+GateResult RunGate(uid_t targetUid, const std::string& processName,
+                   const std::string& libraryPath, int timeoutMs) {
     StartTime = Clock::now();
-    if (processName.empty() || timeoutMs <= 0) {
+    if (processName.empty() || libraryPath.empty() || libraryPath[0] != '/' || timeoutMs <= 0) {
         return GateResult::InvalidArgument;
     }
 
@@ -632,25 +636,39 @@ GateResult ObserveSpawn(uid_t targetUid, const std::string& processName, int tim
             expectedComm.c_str());
     }
 
-    // Zygote and every other child must be running again before this function
-    // returns; only the target is kept stopped for the final detach below.
+    // Zygote and every other child must be running again before injection.
+    // The target is excluded from cleanup and stays stopped for InjectPaused.
     const bool cleanupOkay = CleanupGate(zygotePid, &children, targetPid);
-    bool targetDetached = true;
-    if (targetPid != -1) {
-        if (ptrace(PTRACE_DETACH, targetPid, nullptr, nullptr) != 0) {
-            Log("target pid=%d detach failed: %s", targetPid, std::strerror(errno));
-            targetDetached = false;
-        } else {
-            Log("target pid=%d detached", targetPid);
+    if (!cleanupOkay) {
+        // Do not inject while another tracee may still be frozen. Release the
+        // target too, so this failure leaves no stopped process behind.
+        if (targetPid != -1) {
+            if (ptrace(PTRACE_DETACH, targetPid, nullptr, nullptr) != 0) {
+                Log("target pid=%d detach failed: %s", targetPid, std::strerror(errno));
+            }
         }
-    }
-
-    // A cleanup failure takes precedence because a stuck tracee is actionable.
-    if (!cleanupOkay || !targetDetached) {
         Log("DONE result=cleanup_failed");
         return GateResult::CleanupFailed;
     }
+
     if (targetPid != -1) {
+        // The target is stopped at the PR_SET_NAME syscall exit and is still
+        // traced by this process. InjectPaused performs remote dlopen and owns
+        // the target from here: it detaches on completion, or kills the target
+        // when an unrecoverable mid-call error makes the saved context unsafe.
+        const InjectOutcome outcome = InjectPaused(targetPid, libraryPath, timeoutMs);
+        if (!outcome.ok()) {
+            Log("INJECT_FAIL code=%d name=%s stage=%s errno=%d signal=%d "
+                "pc=0x%zx aborted=%s detail=%s",
+                static_cast<int>(outcome.code), ToString(outcome.code),
+                outcome.stage.c_str(), outcome.error_number, outcome.signal_number,
+                static_cast<size_t>(outcome.fault_pc),
+                outcome.target_aborted ? "yes" : "no", outcome.detail.c_str());
+            Log("DONE result=inject_failed pid=%d", targetPid);
+            return GateResult::InjectFailed;
+        }
+        Log("INJECT_OK pid=%d handle=0x%zx detail=%s",
+            targetPid, static_cast<size_t>(outcome.handle), outcome.detail.c_str());
         Log("DONE result=target_found pid=%d", targetPid);
         return GateResult::TargetFound;
     }

@@ -14,13 +14,15 @@ enum class GateResult : int {
     WaitFailed = 5,
     Timeout = 6,
     CleanupFailed = 7,
+    InjectFailed = 8,
 };
 
 const char* ToString(GateResult result);
 
-// Observe-only spawn gate. Arms PTRACE_O_TRACEFORK on zygote64, follows its
-// children until the target's process name is set, prints what it observed, then
-// detaches every tracee. It does not load an agent or otherwise modify the target.
-GateResult ObserveSpawn(uid_t targetUid, const std::string& processName, int timeoutMs);
+// Arms a fork gate on zygote64 and follows its children until the target's
+// process name is set. After releasing every other tracee, it hands the still
+// stopped target to InjectPaused to load libraryPath, then reports the result.
+GateResult RunGate(uid_t targetUid, const std::string& processName,
+                   const std::string& libraryPath, int timeoutMs);
 
 }  // namespace riskdetect
