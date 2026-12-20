@@ -36,5 +36,12 @@ android {
             version = "3.22.1"
         }
     }
-}
 
+    packaging {
+        jniLibs {
+            // Extract libagent.so so a root helper can pass its path to dlopen
+            // in the target process; the default APK-only packaging has no path.
+            useLegacyPackaging = true
+        }
+    }
+}

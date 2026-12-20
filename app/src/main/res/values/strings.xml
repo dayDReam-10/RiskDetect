@@ -1,5 +1,16 @@
 <resources>
     <string name="app_name">RiskDetect</string>
-    <string name="loading">Loading native layer&#8230;</string>
+    <string name="subtitle">已安装应用 · 点击即启动</string>
+    <string name="search_hint">搜索应用名或包名</string>
+    <string name="refresh">刷新</string>
+    <string name="refreshing">读取中…</string>
+    <string name="loading_apps">正在读取应用列表…</string>
+    <string name="status_count">共 %1$d 个可启动应用</string>
+    <string name="status_count_zero">暂无应用</string>
+    <string name="status_filtered">匹配 %1$d / %2$d 个应用</string>
+    <string name="empty_no_apps">没有找到可启动的应用</string>
+    <string name="empty_no_match">没有匹配的应用</string>
+    <string name="load_failed">读取应用列表失败：%1$s</string>
+    <string name="launch_failed">无法启动 %1$s</string>
+    <string name="uid_format">UID %1$d</string>
 </resources>
-

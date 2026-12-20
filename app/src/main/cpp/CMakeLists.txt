@@ -8,12 +8,18 @@ add_library("native-lib" SHARED native-lib.cpp)
 
 target_link_libraries("native-lib" PRIVATE log)
 
+# Minimal agent payload: its constructor only writes the AGENT_READY marker.
 add_library(agent SHARED agent/agent.cpp)
 target_link_libraries(agent PRIVATE log)
 
-add_executable(injector
-        injector/main.cpp
-        injector/remote_inject.cpp)
-target_compile_options(injector PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(injector PRIVATE dl log)
+# Remote dlopen implementation, injectable only into a thread the caller stopped.
+add_library(InjectCore STATIC injector/remote_inject.cpp)
+target_compile_options(InjectCore PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(InjectCore PUBLIC dl log)
 
+# Observe-only zygote fork gate and command-line entry point.
+add_executable(spawn_gate
+        gate/main.cpp
+        gate/SpawnGate.cpp)
+target_compile_options(spawn_gate PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(spawn_gate PRIVATE InjectCore)

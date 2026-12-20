@@ -1,7 +1,6 @@
 #include "remote_inject.h"
 
 #include <asm/ptrace.h>
-#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <linux/elf.h>
@@ -16,38 +15,55 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+// Arm64 injection core for a thread that the caller already owns and has stopped.
+//
+// The caller is SpawnGate. Once it has identified the right zygote child and
+// stopped it at an early syscall boundary, InjectPaused:
+//   1. Resolves dlopen from the target's maps and the matching local symbol.
+//   2. Saves the thread's registers and temporarily replaces the instruction at
+//      its PC with BRK #0.
+//   3. Builds a dlopen(path, RTLD_NOW) call context.
+//   4. Resumes, catches the BRK when dlopen returns, restores code and registers,
+//      then detaches the target.
 namespace riskdetect {
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr size_t kMaxLibraryPath = 480;
-constexpr uintptr_t kPathBelowStack = 0x800;
-constexpr uintptr_t kCallStackBelowStack = 0x1000;
-constexpr uint32_t kArm64Brk0 = 0xD4200000u;
+// Path limit keeps the string inside the stack scratch area reserved below SP.
+const size_t MaxLibraryPath = 480;
+// Path is stored at original_sp - 0x800; the fake call SP is 0x800 bytes lower.
+// AArch64 has no red zone and stacks grow down, so dlopen's frames use space below
+// call_sp while the path stays safely above it.
+const uintptr_t PathBelowStack = 0x800;
+const uintptr_t CallStackBelowStack = 0x1000;
+// Encoding of the AArch64 instruction "BRK #0".
+const uint32_t Arm64Brk0 = 0xD4200000u;
 
+// One line of /proc/<pid>/maps.
 struct Mapping {
-    uintptr_t start = 0;
-    uintptr_t end = 0;
-    uintptr_t offset = 0;
-    char perms[5] = {};
+    uintptr_t start = 0;   // first virtual address in this mapping
+    uintptr_t end = 0;     // one past the last virtual address
+    uintptr_t offset = 0;  // file offset mapped at start
+    char perms[5] = {};    // r/w/x/p flags, for example "r-xp"
     std::string path;
 };
 
+// Result of polling waitpid for one traced thread.
 enum class StopResult {
-    kStopped,
-    kExited,
-    kTimeout,
-    kError,
+    Stopped,
+    Exited,
+    Timeout,
+    Error,
 };
 
+// Fills an InjectOutcome with the error fields common to every failure path.
 InjectOutcome MakeOutcome(InjectCode code, std::string stage, int error_number = 0,
                           std::string detail = "") {
     InjectOutcome outcome;
@@ -58,18 +74,21 @@ InjectOutcome MakeOutcome(InjectCode code, std::string stage, int error_number =
     return outcome;
 }
 
+// Returns the part after the last '/', or the whole string when there is no slash.
 std::string BaseName(const std::string& path) {
     const size_t separator = path.find_last_of('/');
     return separator == std::string::npos ? path : path.substr(separator + 1);
 }
 
-std::string TrimTrailingNewline(std::string value) {
+// Removes \n \r left by fgets.
+std::string DeleteNewline(std::string value) {
     while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) {
         value.pop_back();
     }
     return value;
 }
 
+// Reads all VMAs visible in /proc/<pid>/maps.
 bool ReadMaps(pid_t pid, std::vector<Mapping>* maps, int* error_number) {
     char maps_path[64];
     if (pid == 0) {
@@ -92,6 +111,8 @@ bool ReadMaps(pid_t pid, std::vector<Mapping>* maps, int* error_number) {
         unsigned long long offset = 0;
         char perms[5] = {};
         int consumed = 0;
+        // "%n" records how many characters were consumed, so the optional pathname
+        // can be taken from the rest of the line. Device and inode are ignored.
         const int fields = std::sscanf(
                 line, "%llx-%llx %4s %llx %*s %*s %n",
                 &start, &end, perms, &offset, &consumed);
@@ -109,7 +130,7 @@ bool ReadMaps(pid_t pid, std::vector<Mapping>* maps, int* error_number) {
             while (*path == ' ' || *path == '\t') {
                 ++path;
             }
-            mapping.path = TrimTrailingNewline(path);
+            mapping.path = DeleteNewline(path);
         }
         maps->push_back(std::move(mapping));
     }
@@ -142,7 +163,8 @@ bool GetModuleBase(const std::vector<Mapping>& maps, const std::string& path,
     return found;
 }
 
-bool FindTargetModule(const std::vector<Mapping>& target_maps,
+// Finds the module containing dlopen inside the target. Exact paths are preferred.
+bool FindModule(const std::vector<Mapping>& target_maps,
                       const std::string& local_path, std::string* target_path,
                       uintptr_t* target_base) {
     if (GetModuleBase(target_maps, local_path, target_base)) {
@@ -173,7 +195,8 @@ bool FindTargetModule(const std::vector<Mapping>& target_maps,
     return GetModuleBase(target_maps, *target_path, target_base);
 }
 
-bool ResolveTargetDlopen(const std::vector<Mapping>& target_maps,
+// Computes the runtime address of dlopen in the target.
+bool GetDlopenAddr(const std::vector<Mapping>& target_maps,
                          uintptr_t* target_dlopen, std::string* detail,
                          int* error_number) {
     dlerror();
@@ -193,6 +216,7 @@ bool ResolveTargetDlopen(const std::vector<Mapping>& target_maps,
     }
 
     std::string local_path;
+    // Find which file-backed mapping owns the resolved dlopen address.
     for (const Mapping& mapping : local_maps) {
         if (local_address >= mapping.start && local_address < mapping.end) {
             local_path = mapping.path;
@@ -214,7 +238,7 @@ bool ResolveTargetDlopen(const std::vector<Mapping>& target_maps,
 
     std::string target_path;
     uintptr_t target_base = 0;
-    if (!FindTargetModule(target_maps, local_path, &target_path, &target_base)) {
+    if (!FindModule(target_maps, local_path, &target_path, &target_base)) {
         *error_number = ENOENT;
         *detail = "target does not map " + local_path;
         return false;
@@ -230,37 +254,10 @@ bool ResolveTargetDlopen(const std::vector<Mapping>& target_maps,
     return true;
 }
 
-bool ListThreads(pid_t pid, std::vector<pid_t>* tids, int* error_number) {
-    char task_path[64];
-    std::snprintf(task_path, sizeof(task_path), "/proc/%d/task", pid);
-    DIR* directory = opendir(task_path);
-    if (directory == nullptr) {
-        *error_number = errno;
-        return false;
-    }
-
-    tids->clear();
-    while (dirent* entry = readdir(directory)) {
-        char* end = nullptr;
-        errno = 0;
-        const long value = std::strtol(entry->d_name, &end, 10);
-        if (errno == 0 && end != entry->d_name && *end == '\0' && value > 0) {
-            tids->push_back(static_cast<pid_t>(value));
-        }
-    }
-    closedir(directory);
-
-    if (std::find(tids->begin(), tids->end(), pid) == tids->end()) {
-        *error_number = ESRCH;
-        return false;
-    }
-    tids->erase(std::remove(tids->begin(), tids->end(), pid), tids->end());
-    std::sort(tids->begin(), tids->end());
-    tids->insert(tids->begin(), pid);
-    return true;
-}
-
-StopResult WaitForStop(pid_t tid, int timeout_ms, int* status, int* error_number) {
+// Polls waitpid until tid reports a ptrace stop, exits, an error, or the timeout.
+// __WALL is required for threads other than the thread-group leader. WNOHANG plus a
+// short sleep bounds the wait; this function does not itself resume or stop the tracee.
+StopResult WaitStop(pid_t tid, int timeout_ms, int* status, int* error_number) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     while (true) {
         int current_status = 0;
@@ -268,25 +265,25 @@ StopResult WaitForStop(pid_t tid, int timeout_ms, int* status, int* error_number
         if (result == tid) {
             if (WIFSTOPPED(current_status)) {
                 *status = current_status;
-                return StopResult::kStopped;
+                return StopResult::Stopped;
             }
             if (WIFEXITED(current_status) || WIFSIGNALED(current_status)) {
                 *status = current_status;
-                return StopResult::kExited;
+                return StopResult::Exited;
             }
         } else if (result < 0 && errno != EINTR) {
             *error_number = errno;
-            return StopResult::kError;
+            return StopResult::Error;
         }
         if (Clock::now() >= deadline) {
             *error_number = ETIMEDOUT;
-            return StopResult::kTimeout;
+            return StopResult::Timeout;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
 
-bool GetRegisters(pid_t tid, user_pt_regs* registers, int* error_number) {
+bool GetRegs(pid_t tid, user_pt_regs* registers, int* error_number) {
     iovec view{registers, sizeof(*registers)};
     errno = 0;
     const long result = ptrace(
@@ -303,7 +300,7 @@ bool GetRegisters(pid_t tid, user_pt_regs* registers, int* error_number) {
     return true;
 }
 
-bool SetRegisters(pid_t tid, const user_pt_regs& registers, int* error_number) {
+bool SetRegs(pid_t tid, const user_pt_regs& registers, int* error_number) {
     iovec view{const_cast<user_pt_regs*>(&registers), sizeof(registers)};
     errno = 0;
     const long result = ptrace(
@@ -316,6 +313,7 @@ bool SetRegisters(pid_t tid, const user_pt_regs& registers, int* error_number) {
     return true;
 }
 
+// Reads eight bytes from target memory with ptrace. The address must be 8-byte aligned.
 bool PeekWord(pid_t tid, uintptr_t address, uint64_t* value, int* error_number) {
     errno = 0;
     const long result = ptrace(PTRACE_PEEKDATA, tid,
@@ -328,6 +326,8 @@ bool PeekWord(pid_t tid, uintptr_t address, uint64_t* value, int* error_number) 
     return true;
 }
 
+// Writes an aligned 8-byte word with ptrace. Used to replace and restore the 4-byte
+// instruction containing saved PC, and to restore the original code word after BRK.
 bool PokeText(pid_t tid, uintptr_t address, uint64_t value, int* error_number) {
     errno = 0;
     const long result = ptrace(
@@ -340,7 +340,9 @@ bool PokeText(pid_t tid, uintptr_t address, uint64_t value, int* error_number) {
     return true;
 }
 
-bool ReadRemote(pid_t pid, uintptr_t address, void* buffer, size_t length,
+// Bulk-copies target memory into the injector with process_vm_readv.
+// A short transfer is treated as failure because partial data must not be trusted.
+bool ReadMem(pid_t pid, uintptr_t address, void* buffer, size_t length,
                 int* error_number) {
     iovec local{buffer, length};
     iovec remote{reinterpret_cast<void*>(address), length};
@@ -352,7 +354,8 @@ bool ReadRemote(pid_t pid, uintptr_t address, void* buffer, size_t length,
     return true;
 }
 
-bool WriteRemote(pid_t pid, uintptr_t address, const void* buffer, size_t length,
+// Bulk-copies injector memory into the target with process_vm_writev.
+bool WriteMem(pid_t pid, uintptr_t address, const void* buffer, size_t length,
                  int* error_number) {
     iovec local{const_cast<void*>(buffer), length};
     iovec remote{reinterpret_cast<void*>(address), length};
@@ -364,7 +367,10 @@ bool WriteRemote(pid_t pid, uintptr_t address, const void* buffer, size_t length
     return true;
 }
 
-bool IsWritableRange(const std::vector<Mapping>& maps, uintptr_t start, size_t length) {
+// Checks that [start, start + length) fits inside one writable target mapping.
+// The injector writes the path only after this check, so a bad SP cannot silently
+// overwrite read-only memory or an unmapped guard page.
+bool IsWritable(const std::vector<Mapping>& maps, uintptr_t start, size_t length) {
     if (start + length < start) {
         return false;
     }
@@ -381,76 +387,81 @@ bool IsWritableRange(const std::vector<Mapping>& maps, uintptr_t start, size_t l
 
 }  // namespace
 
-// error -> str
+// Converts a result code to a stable diagnostic name for logs and error messages.
+// Keep this switch in sync with InjectCode in remote_inject.h.
 const char* ToString(InjectCode code) {
     switch (code) {
-        case InjectCode::kOk:
+        case InjectCode::Ok:
             return "OK";
-        case InjectCode::kInvalidArgument:
+        case InjectCode::InvalidArgument:
             return "INVALID_ARGUMENT";
-        case InjectCode::kThreadEnumerationFailed:
-            return "THREAD_ENUMERATION_FAILED";
-        case InjectCode::kThreadStopFailed:
-            return "THREAD_STOP_FAILED";
-        case InjectCode::kMapsUnavailable:
+        case InjectCode::MapsUnavailable:
             return "MAPS_UNAVAILABLE";
-        case InjectCode::kSymbolResolutionFailed:
+        case InjectCode::SymbolResolutionFailed:
             return "SYMBOL_RESOLUTION_FAILED";
-        case InjectCode::kStackUnavailable:
+        case InjectCode::StackUnavailable:
             return "STACK_UNAVAILABLE";
-        case InjectCode::kMemoryAccessFailed:
+        case InjectCode::MemoryAccessFailed:
             return "MEMORY_ACCESS_FAILED";
-        case InjectCode::kCodePatchFailed:
+        case InjectCode::CodePatchFailed:
             return "CODE_PATCH_FAILED";
-        case InjectCode::kRegisterAccessFailed:
+        case InjectCode::RegisterAccessFailed:
             return "REGISTER_ACCESS_FAILED";
-        case InjectCode::kResumeFailed:
+        case InjectCode::ResumeFailed:
             return "RESUME_FAILED";
-        case InjectCode::kWaitFailed:
+        case InjectCode::WaitFailed:
             return "WAIT_FAILED";
-        case InjectCode::kCallTimeout:
+        case InjectCode::CallTimeout:
             return "CALL_TIMEOUT";
-        case InjectCode::kTargetSignal:
+        case InjectCode::TargetSignal:
             return "TARGET_SIGNAL";
-        case InjectCode::kCodeRestoreFailed:
+        case InjectCode::CodeRestoreFailed:
             return "CODE_RESTORE_FAILED";
-        case InjectCode::kDlopenFailed:
+        case InjectCode::DlopenFailed:
             return "DLOPEN_FAILED";
-        case InjectCode::kCleanupFailed:
+        case InjectCode::CleanupFailed:
             return "CLEANUP_FAILED";
     }
     return "UNKNOWN";
 }
 
-InjectOutcome InjectLibrary(pid_t target_pid, const std::string& library_path,
-                            int timeout_ms) {
+// Invokes dlopen(library_path, RTLD_NOW) from a thread that the caller has already
+// stopped under its ptrace control.
+//
+// Success means dlopen returned a non-null handle and the constructor has finished.
+// Failures before the first PTRACE_CONT restore the patched instruction/registers and
+// detach (target keeps running). Failures after PTRACE_CONT terminate the target: its
+// stack and registers then belong to the partially executed remote call, so resuming
+// from the saved entry context would corrupt it. target_aborted records that choice.
+InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
+                           int timeout_ms) {
+    // The library path is passed verbatim to the target's loader. It must be absolute
+    // and fit with its trailing NUL in the scratch area.
     if (target_pid <= 0 || library_path.empty() || library_path[0] != '/' ||
-        library_path.size() + 1 > kMaxLibraryPath || timeout_ms <= 0) {
-        return MakeOutcome(InjectCode::kInvalidArgument, "validate_arguments", EINVAL,
+        library_path.size() + 1 > MaxLibraryPath || timeout_ms <= 0) {
+        return MakeOutcome(InjectCode::InvalidArgument, "validate_arguments", EINVAL,
                            "need pid > 0, absolute library path < 480 bytes, timeout > 0");
     }
 
     int error_number = 0;
-    std::vector<pid_t> tids;
-    if (!ListThreads(target_pid, &tids, &error_number)) {
-        return MakeOutcome(InjectCode::kThreadEnumerationFailed, "enumerate_threads",
-                           error_number, "cannot enumerate /proc/<pid>/task");
-    }
-
-    std::vector<pid_t> stopped;
-    auto detach_stopped = [&]() {
-        int first_error = 0;
-        for (auto it = stopped.rbegin(); it != stopped.rend(); ++it) {
-            if (ptrace(PTRACE_DETACH, *it, nullptr, nullptr) != 0 && first_error == 0) {
-                first_error = errno;
-            }
+    // The caller hands over a stopped tracee. Injection restores and detaches it.
+    bool target_attached = true;
+    // Detach the target once. Repeated cleanup paths become harmless no-ops.
+    auto detach_target = [&]() {
+        if (!target_attached) {
+            return 0;
         }
-        stopped.clear();
-        return first_error;
+        target_attached = false;
+        if (ptrace(PTRACE_DETACH, target_pid, nullptr, nullptr) != 0) {
+            return errno;
+        }
+        return 0;
     };
+    // Reports an error before the target's execution context was redirected. The
+    // original error stays primary; a detach failure is appended as extra context.
     auto bail = [&](InjectCode code, const std::string& stage, int err,
                     const std::string& detail) {
-        const int detach_error = detach_stopped();
+        const int detach_error = detach_target();
         InjectOutcome outcome = MakeOutcome(code, stage, err, detail);
         if (detach_error != 0) {
             outcome.detail += "; detach failed: " + std::string(std::strerror(detach_error));
@@ -458,111 +469,86 @@ InjectOutcome InjectLibrary(pid_t target_pid, const std::string& library_path,
         return outcome;
     };
 
-    for (const pid_t tid : tids) {
-        // The first version targets an early-stopped process. Freezing all of its
-        // threads prevents another thread from racing the linker while we call it.
-        errno = 0;
-        if (ptrace(PTRACE_SEIZE, tid, nullptr, nullptr) != 0) {
-            error_number = errno;
-            if (tid != target_pid && (error_number == ESRCH || error_number == EPERM)) {
-                continue;
-            }
-            return bail(InjectCode::kThreadStopFailed, "seize_thread", error_number,
-                        "PTRACE_SEIZE failed for tid " + std::to_string(tid));
-        }
-
-        errno = 0;
-        if (ptrace(PTRACE_INTERRUPT, tid, nullptr, nullptr) != 0) {
-            error_number = errno;
-            if (tid != target_pid && error_number == ESRCH) {
-                continue;
-            }
-            return bail(InjectCode::kThreadStopFailed, "interrupt_thread", error_number,
-                        "PTRACE_INTERRUPT failed for tid " + std::to_string(tid));
-        }
-
-        int status = 0;
-        const StopResult stop = WaitForStop(tid, timeout_ms, &status, &error_number);
-        if (stop == StopResult::kStopped) {
-            stopped.push_back(tid);
-            continue;
-        }
-        if (tid != target_pid && stop == StopResult::kExited) {
-            continue;
-        }
-        if (stop == StopResult::kTimeout) {
-            return bail(InjectCode::kThreadStopFailed, "wait_thread_stop", ETIMEDOUT,
-                        "target did not stop");
-        }
-        return bail(InjectCode::kThreadStopFailed, "wait_thread_stop", error_number,
-                    "target exited or waitpid failed");
-    }
-
-    if (std::find(stopped.begin(), stopped.end(), target_pid) == stopped.end()) {
-        return bail(InjectCode::kThreadStopFailed, "wait_thread_stop", ESRCH,
-                    "main thread did not reach ptrace stop");
-    }
-
+    // With the target thread stopped, inspect its address space and locate dlopen.
     std::vector<Mapping> target_maps;
     if (!ReadMaps(target_pid, &target_maps, &error_number)) {
-        return bail(InjectCode::kMapsUnavailable, "read_target_maps", error_number,
+        return bail(InjectCode::MapsUnavailable, "read_target_maps", error_number,
                     "cannot read target maps");
     }
 
     uintptr_t target_dlopen = 0;
     std::string symbol_detail;
-    if (!ResolveTargetDlopen(target_maps, &target_dlopen, &symbol_detail, &error_number)) {
-        return bail(InjectCode::kSymbolResolutionFailed, "resolve_dlopen", error_number,
+    if (!GetDlopenAddr(target_maps, &target_dlopen, &symbol_detail, &error_number)) {
+        return bail(InjectCode::SymbolResolutionFailed, "resolve_dlopen", error_number,
                     symbol_detail);
     }
 
+    // Preserve the complete interrupted context. The remote call uses a modified copy;
+    // this snapshot is what gets restored after the BRK return marker is hit.
     user_pt_regs saved_registers{};
-    if (!GetRegisters(target_pid, &saved_registers, &error_number)) {
-        return bail(InjectCode::kRegisterAccessFailed, "get_registers", error_number,
+    if (!GetRegs(target_pid, &saved_registers, &error_number)) {
+        return bail(InjectCode::RegisterAccessFailed, "get_registers", error_number,
                     "PTRACE_GETREGSET(NT_PRSTATUS) failed");
     }
     if ((saved_registers.pc & 3u) != 0 || saved_registers.sp == 0) {
-        return bail(InjectCode::kRegisterAccessFailed, "validate_registers", EINVAL,
+        return bail(InjectCode::RegisterAccessFailed, "validate_registers", EINVAL,
                     "target PC is not instruction-aligned or SP is null");
     }
 
     const uintptr_t saved_pc = saved_registers.pc;
     const uintptr_t saved_sp = saved_registers.sp;
-    // AArch64 stacks grow down. Keep the path above call_sp so the callee's
-    // frames grow into unused stack space instead of over the path buffer.
+    // Build a fake call frame below the interrupted SP. Both addresses are rounded
+    // down to 16 bytes for the AArch64 stack alignment rule. The path sits 0x800
+    // bytes below the original SP and 0x800 bytes ABOVE the new SP. dlopen grows its
+    // stack downward from call_sp, so its frames cannot overwrite the path.
     const uintptr_t scratch =
-            (saved_sp - kPathBelowStack) & ~static_cast<uintptr_t>(0xF);
+            (saved_sp - PathBelowStack) & ~static_cast<uintptr_t>(0xF);
     const uintptr_t call_sp =
-            (saved_sp - kCallStackBelowStack) & ~static_cast<uintptr_t>(0xF);
+            (saved_sp - CallStackBelowStack) & ~static_cast<uintptr_t>(0xF);
     const size_t path_length = library_path.size() + 1;
-    if (saved_sp < kCallStackBelowStack || call_sp >= scratch ||
-        !IsWritableRange(target_maps, scratch, path_length) ||
-        !IsWritableRange(target_maps, call_sp, 16)) {
-        return bail(InjectCode::kStackUnavailable, "prepare_stack", EFAULT,
+    // Both the path bytes and the new stack pointer must be inside target memory
+    // that is actually writable. This rejects a null/corrupt SP before any write.
+    if (saved_sp < CallStackBelowStack || call_sp >= scratch ||
+        !IsWritable(target_maps, scratch, path_length) ||
+        !IsWritable(target_maps, call_sp, 16)) {
+        return bail(InjectCode::StackUnavailable, "prepare_stack", EFAULT,
                     "writable target stack space below SP was not found");
     }
 
+    // ptrace reads/writes eight bytes at a time on arm64, while the instruction
+    // containing saved_pc is four bytes. Use the aligned 8-byte word and select
+    // its low or high 32-bit half. shift is 0 or 32 bits.
     const uintptr_t word_address = saved_pc & ~static_cast<uintptr_t>(0x7);
     const unsigned shift = static_cast<unsigned>((saved_pc & 4u) * 8u);
     uint64_t original_word = 0;
     if (!PeekWord(target_pid, word_address, &original_word, &error_number)) {
-        return bail(InjectCode::kCodePatchFailed, "read_resume_instruction", error_number,
+        return bail(InjectCode::CodePatchFailed, "read_resume_instruction", error_number,
                     "PTRACE_PEEKDATA at original PC failed");
     }
+    // Clear only the halfword slot containing saved_pc and insert BRK #0 there.
+    // The other instruction in the 8-byte word must stay unchanged.
     const uint64_t instruction_mask = 0xFFFFFFFFULL << shift;
     const uint64_t patched_word =
             (original_word & ~instruction_mask) |
-            (static_cast<uint64_t>(kArm64Brk0) << shift);
+            (static_cast<uint64_t>(Arm64Brk0) << shift);
 
+    // Preserve any bytes in the scratch stack area that will be overwritten by the
+    // path. They are restored if injection fails before the remote call is dispatched.
     std::vector<uint8_t> original_stack(path_length);
-    if (!ReadRemote(target_pid, scratch, original_stack.data(), path_length,
+    if (!ReadMem(target_pid, scratch, original_stack.data(), path_length,
                     &error_number)) {
-        return bail(InjectCode::kMemoryAccessFailed, "backup_stack", error_number,
+        return bail(InjectCode::MemoryAccessFailed, "backup_stack", error_number,
                     "process_vm_readv failed below target SP");
     }
 
+    // Rollback bookkeeping for the two kinds of state changed in the target:
+    // code_patched means the BRK word is still installed; stack_written means the
+    // scratch area may contain our path and should be restored on an early failure.
     bool code_patched = false;
     bool stack_written = false;
+    // Best-effort undo for failures while the target is still stopped before dispatch.
+    // Restoring the code word first is essential: resuming onto an orphaned BRK would
+    // deliver an unexpected SIGTRAP to a process with no tracer.
     auto restore_patch = [&]() {
         bool restored = true;
         int restore_error = 0;
@@ -574,7 +560,7 @@ InjectOutcome InjectLibrary(pid_t target_pid, const std::string& library_path,
             }
         }
         if (stack_written) {
-            if (WriteRemote(target_pid, scratch, original_stack.data(), path_length,
+            if (WriteMem(target_pid, scratch, original_stack.data(), path_length,
                             &restore_error)) {
                 stack_written = false;
             } else {
@@ -583,20 +569,27 @@ InjectOutcome InjectLibrary(pid_t target_pid, const std::string& library_path,
         }
         return restored;
     };
+    // Last-resort cleanup after state has become unsafe to resume. Try to undo the
+    // patch, kill the whole process, and detach the stopped thread so the kernel
+    // does not leave it frozen if this injector process exits or crashes.
+    // target_aborted tells the caller that killing the target was intentional.
     auto force_cleanup_traced = [&](std::string detail) {
         restore_patch();
         if (kill(target_pid, SIGKILL) != 0 && errno != ESRCH) {
             detail += "; kill(SIGKILL) failed: " + std::string(std::strerror(errno));
         }
-        for (const pid_t tid : stopped) {
-            ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
+        if (target_attached) {
+            ptrace(PTRACE_DETACH, target_pid, nullptr, nullptr);
+            target_attached = false;
         }
-        stopped.clear();
         InjectOutcome outcome =
-                MakeOutcome(InjectCode::kTargetSignal, "remote_dlopen", 0, std::move(detail));
+                MakeOutcome(InjectCode::TargetSignal, "remote_dlopen", 0, std::move(detail));
         outcome.target_aborted = true;
         return outcome;
     };
+    // Failure handling after the target was modified but before PTRACE_CONT. If the
+    // original code and scratch bytes are restored cleanly, the target can be detached
+    // normally. If rollback itself fails, kill it instead of resuming corrupted state.
     auto bail_after_rewrite = [&](InjectCode code, const std::string& stage, int err,
                                   const std::string& detail) {
         if (!restore_patch()) {
@@ -610,32 +603,40 @@ InjectOutcome InjectLibrary(pid_t target_pid, const std::string& library_path,
         return bail(code, stage, err, detail);
     };
 
-    // The interrupted PC is both the original resume point and the return
-    // address for dlopen. Its instruction temporarily becomes BRK #0.
+    // Install the return trap. saved_pc is both the original resume point and the
+    // address dlopen will return to through LR. Until restoration, that address holds
+    // BRK #0, so a normal "ret" from dlopen stops the target under our ptrace control.
     if (!PokeText(target_pid, word_address, patched_word, &error_number)) {
-        return bail(InjectCode::kCodePatchFailed, "patch_resume_instruction", error_number,
+        return bail(InjectCode::CodePatchFailed, "patch_resume_instruction", error_number,
                     "PTRACE_POKETEXT(original PC -> BRK #0) failed");
     }
     code_patched = true;
 
+    // Mark stack_written before the copy starts: a failed call might have written
+    // some bytes, and restore_patch will put the saved bytes back.
     stack_written = true;
-    if (!WriteRemote(target_pid, scratch, library_path.c_str(), path_length,
+    if (!WriteMem(target_pid, scratch, library_path.c_str(), path_length,
                      &error_number)) {
-        return bail_after_rewrite(InjectCode::kMemoryAccessFailed, "write_library_path",
+        return bail_after_rewrite(InjectCode::MemoryAccessFailed, "write_library_path",
                                   error_number,
                                   "process_vm_writev failed for target stack scratch");
     }
+    // Turn the stopped thread into a caller of dlopen(path, RTLD_NOW).
+    // Start from the saved snapshot so unrelated registers (including x18) survive.
     user_pt_regs call_registers = saved_registers;
-    call_registers.regs[0] = scratch;
-    call_registers.regs[1] = RTLD_NOW;
-    call_registers.regs[30] = saved_pc;
-    call_registers.sp = call_sp;
-    call_registers.pc = target_dlopen;
-    if (!SetRegisters(target_pid, call_registers, &error_number)) {
-        return bail_after_rewrite(InjectCode::kRegisterAccessFailed, "set_call_registers",
+    call_registers.regs[0] = scratch;       // x0 = const char* filename
+    call_registers.regs[1] = RTLD_NOW;      // x1 = flags
+    call_registers.regs[30] = saved_pc;     // LR = BRK return marker
+    call_registers.sp = call_sp;            // writable fake stack frame
+    call_registers.pc = target_dlopen;      // next instruction to execute
+    if (!SetRegs(target_pid, call_registers, &error_number)) {
+        return bail_after_rewrite(InjectCode::RegisterAccessFailed, "set_call_registers",
                                   error_number, "PTRACE_SETREGSET for remote dlopen failed");
     }
 
+    // Any failure from here until the BRK marker is validated means the target may
+    // already be executing inside dlopen. The entry snapshot alone cannot reconstruct
+    // arbitrary callee-modified state, so cleanup must terminate rather than resume it.
     auto abort_after_call = [&](std::string detail) {
         // Once the target runs inside dlopen, its saved entry context is no
         // longer enough for a reliable rollback. Terminate it rather than leave
@@ -643,62 +644,95 @@ InjectOutcome InjectLibrary(pid_t target_pid, const std::string& library_path,
         return force_cleanup_traced(std::move(detail));
     };
 
+    // Dispatch the fake call. Until this succeeds the thread is still safely stopped,
+    // so a CONT failure restores both registers and code and detaches normally.
     errno = 0;
     if (ptrace(PTRACE_CONT, target_pid, nullptr, nullptr) != 0) {
         error_number = errno;
         int ignored = 0;
-        SetRegisters(target_pid, saved_registers, &ignored);
-        return bail_after_rewrite(InjectCode::kResumeFailed, "resume_for_dlopen",
+        SetRegs(target_pid, saved_registers, &ignored);
+        return bail_after_rewrite(InjectCode::ResumeFailed, "resume_for_dlopen",
                                   error_number, "PTRACE_CONT failed");
     }
 
+    // Wait for the first ptrace stop after dispatch. On timeout or wait error the
+    // target may be stuck inside the loader, so it is aborted by abort_after_call.
     int status = 0;
-    const StopResult call_stop = WaitForStop(target_pid, timeout_ms, &status, &error_number);
-    if (call_stop == StopResult::kTimeout) {
-        InjectOutcome outcome = abort_after_call("remote dlopen did not return before timeout");
-        outcome.code = InjectCode::kCallTimeout;
+    const StopResult call_stop = WaitStop(target_pid, timeout_ms, &status, &error_number);
+    if (call_stop == StopResult::Timeout) {
+        user_pt_regs stuck{};
+        int read_error = 0;
+        char detail[320];
+        const bool have_regs = GetRegs(target_pid, &stuck, &read_error);
+        if (have_regs) {
+            std::snprintf(detail, sizeof(detail),
+                          "remote dlopen did not return before timeout: "
+                          "pc=0x%zx lr=0x%zx sp=0x%zx x0=0x%zx x8=0x%zx",
+                          static_cast<size_t>(stuck.pc), static_cast<size_t>(stuck.regs[30]),
+                          static_cast<size_t>(stuck.sp), static_cast<size_t>(stuck.regs[0]),
+                          static_cast<size_t>(stuck.regs[8]));
+        } else {
+            std::snprintf(detail, sizeof(detail),
+                          "remote dlopen did not return before timeout; GetRegs failed: %s",
+                          std::strerror(read_error));
+        }
+        InjectOutcome outcome = abort_after_call(detail);
+        outcome.code = InjectCode::CallTimeout;
         outcome.error_number = ETIMEDOUT;
+        if (have_regs) {
+            outcome.fault_pc = stuck.pc;
+        }
         return outcome;
     }
-    if (call_stop == StopResult::kExited) {
+    if (call_stop == StopResult::Exited) {
+        // The tracee died during the call, so there is no context left to restore.
+        // Clear the bookkeeping so no cleanup tries to detach a thread that is gone.
         code_patched = false;
-        stopped.clear();
+        target_attached = false;
         InjectOutcome outcome = MakeOutcome(
-                InjectCode::kWaitFailed, "remote_dlopen", ECHILD,
+                InjectCode::WaitFailed, "remote_dlopen", ECHILD,
                 "target exited while executing remote dlopen");
         outcome.target_aborted = true;
         return outcome;
     }
-    if (call_stop == StopResult::kError) {
+    if (call_stop == StopResult::Error) {
         InjectOutcome outcome = abort_after_call(
                 "waitpid failed during remote dlopen: " +
                 std::string(std::strerror(error_number)));
-        outcome.code = InjectCode::kWaitFailed;
+        outcome.code = InjectCode::WaitFailed;
         outcome.error_number = error_number;
         return outcome;
     }
 
+    // WSTOPSIG is the signal reported for the ptrace stop that just occurred.
+    // The expected result is SIGTRAP generated by BRK at saved_pc after dlopen returns.
     const int stop_signal = WSTOPSIG(status);
+    // Fetch the post-call register set: x0 now holds dlopen's return value (the handle),
+    // and PC tells us where the BRK was reported.
     user_pt_regs after_registers{};
-    if (!GetRegisters(target_pid, &after_registers, &error_number)) {
+    if (!GetRegs(target_pid, &after_registers, &error_number)) {
         InjectOutcome outcome = abort_after_call("cannot read target registers after trap");
-        outcome.code = InjectCode::kRegisterAccessFailed;
+        outcome.code = InjectCode::RegisterAccessFailed;
         outcome.error_number = error_number;
         return outcome;
     }
 
-    // Linux may report the BRK PC itself or the following instruction.
+    // Linux may report the BRK PC itself or the following instruction. Both values
+    // are accepted, but the stop must be SIGTRAP. Any other signal, or a trap at an
+    // unrelated PC, is treated as a failure in the remote call and aborts the target.
     const bool at_brk = stop_signal == SIGTRAP &&
                         (after_registers.pc == saved_pc ||
                          after_registers.pc == saved_pc + 4);
     if (!at_brk) {
+        // Preserve the faulting signal and PC in the returned outcome. LR (x30) is
+        // included in the text because it helps locate the crashing library.
         char detail[192];
         std::snprintf(detail, sizeof(detail),
                       "remote call stopped off marker: signal=%d pc=0x%zx lr=0x%zx",
                       stop_signal, static_cast<size_t>(after_registers.pc),
                       static_cast<size_t>(after_registers.regs[30]));
         InjectOutcome outcome = abort_after_call(detail);
-        outcome.code = InjectCode::kTargetSignal;
+        outcome.code = InjectCode::TargetSignal;
         outcome.error_number = 0;
         outcome.signal_number = stop_signal;
         outcome.fault_pc = after_registers.pc;
@@ -706,42 +740,57 @@ InjectOutcome InjectLibrary(pid_t target_pid, const std::string& library_path,
         return outcome;
     }
 
+    // System V ABI: integer/pointer return values arrive in x0. dlopen returns an
+    // opaque handle on success; zero means it failed before producing a library.
     const uintptr_t handle = after_registers.regs[0];
+    // Put the original instruction back before the target can execute at saved_pc.
+    // If this write fails, never detach: kill the target via abort_after_call.
     int ignored = 0;
     if (!PokeText(target_pid, word_address, original_word, &ignored)) {
         InjectOutcome outcome = abort_after_call("failed to restore original instruction at resume PC");
-        outcome.code = InjectCode::kCodeRestoreFailed;
+        outcome.code = InjectCode::CodeRestoreFailed;
         outcome.error_number = ignored;
         return outcome;
     }
     code_patched = false;
-    stack_written = false;  // Below-SP scratch is dead after the original SP is restored.
+    // The scratch area lies below the original SP, so it is dead stack again once
+    // saved_registers are restored. Only code restoration has to happen before that.
+    stack_written = false;
 
-    if (!SetRegisters(target_pid, saved_registers, &error_number)) {
+    // Restore every register, including the original PC, SP, LR, flags and x0.
+    // Execution will continue from the instruction that was interrupted originally.
+    if (!SetRegs(target_pid, saved_registers, &error_number)) {
         InjectOutcome outcome = abort_after_call("failed to restore target registers");
-        outcome.code = InjectCode::kRegisterAccessFailed;
+        outcome.code = InjectCode::RegisterAccessFailed;
         outcome.error_number = error_number;
         return outcome;
     }
 
-    const int detach_error = detach_stopped();
+    // Release the target thread. It resumes with its original context.
+    const int detach_error = detach_target();
     if (detach_error != 0) {
         InjectOutcome outcome = MakeOutcome(
-                InjectCode::kCleanupFailed, "detach", detach_error,
-                "library call finished but one or more threads failed to detach");
+                InjectCode::CleanupFailed, "detach", detach_error,
+                "library call finished but the target thread failed to detach");
         outcome.handle = handle;
         return outcome;
     }
 
+    // A zero handle is a normal loader rejection (bad path/namespace/ELF), not a
+    // target-state failure. The target was restored and detached above, so report
+    // DLOPEN_FAILED while leaving it running. The constructor did not run.
     if (handle == 0) {
         InjectOutcome outcome = MakeOutcome(
-                InjectCode::kDlopenFailed, "remote_dlopen", ENOENT,
+                InjectCode::DlopenFailed, "remote_dlopen", ENOENT,
                 "dlopen returned NULL; loader rejected path, namespace, or ELF: " +
                         symbol_detail);
         return outcome;
     }
 
-    InjectOutcome outcome = MakeOutcome(InjectCode::kOk, "remote_dlopen", 0, symbol_detail);
+    // Non-null handle: the loader mapped the ELF and ran its init_array, including
+    // our constructor, before returning here. dlopen was called synchronously, so
+    // this also means the agent initialization finished before we detached.
+    InjectOutcome outcome = MakeOutcome(InjectCode::Ok, "remote_dlopen", 0, symbol_detail);
     outcome.handle = handle;
     return outcome;
 }

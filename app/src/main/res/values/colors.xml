@@ -1,0 +1,12 @@
+<resources>
+    <color name="background">#0D1117</color>
+    <color name="surface">#161B22</color>
+    <color name="surface_stroke">#30363D</color>
+    <color name="badge_bg">#21262D</color>
+    <color name="divider">#21262D</color>
+    <color name="text_primary">#F0F6FC</color>
+    <color name="text_secondary">#8B949E</color>
+    <color name="accent">#58A6FF</color>
+    <color name="on_accent">#0D1117</color>
+    <color name="ic_launcher_background">#423532</color>
+</resources>
