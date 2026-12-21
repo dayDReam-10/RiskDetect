@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="gutter">20dp</dimen>
+    <dimen name="inset">18dp</dimen>
+    <dimen name="section">24dp</dimen>
+    <dimen name="gap">12dp</dimen>
+    <dimen name="radius">18dp</dimen>
+    <dimen name="small_radius">12dp</dimen>
+    <dimen name="tap">48dp</dimen>
+    <dimen name="body">15sp</dimen>
+    <dimen name="caption">13sp</dimen>
+    <dimen name="subtitle">17sp</dimen>
+    <dimen name="headline">24sp</dimen>
+    <dimen name="max_content">720dp</dimen>
+</resources>

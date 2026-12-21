@@ -37,6 +37,13 @@ android {
         }
     }
 
+    sourceSets {
+        getByName("main") {
+            // CMake stages the gate executable here as libspawn_gate.so.
+            jniLibs.srcDir(layout.buildDirectory.dir("generated/spawnGateJniLibs"))
+        }
+    }
+
     packaging {
         jniLibs {
             // Extract libagent.so so a root helper can pass its path to dlopen

@@ -1,3 +1,5 @@
+#include "hook/Hook.h"
+
 #include <android/log.h>
 #include <cstdio>
 #include <unistd.h>
@@ -9,4 +11,8 @@ static void on_agent_loaded() {
     std::snprintf(message, sizeof(message), "AGENT_READY pid=%d tid=%d", getpid(), gettid());
     // Observable proof of load: tag=RiskDetectAgent, message starts with AGENT_READY.
     __android_log_write(ANDROID_LOG_INFO, "RiskDetectAgent", message);
+
+    if (!InstallHooks(HookStage::Native)) {
+        __android_log_write(ANDROID_LOG_ERROR, "RiskDetectAgent", "HOOK_INSTALL_FAILED");
+    }
 }

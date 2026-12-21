@@ -1,5 +1,6 @@
 #include "SpawnGate.h"
 #include "../injector/remote_inject.h"
+#include "SvcMonitor.h"
 
 #include <asm/ptrace.h>
 #include <dirent.h>
@@ -290,7 +291,6 @@ StopOutcome StopTracee(pid_t tid, int* status, int timeoutMs = 300) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
-
 // Stops a running tracee (or consumes its queued stop) and detaches it without
 // injecting any signal. clearOptions is used for zygote so TRACEFORK is removed
 // before it resumes and starts forking untraced children again.
@@ -358,6 +358,10 @@ bool CleanupGate(pid_t zygotePid, std::unordered_map<pid_t, ChildState>* childre
         if (tid == keepPid) {
             continue;
         }
+        if (!RestoreOriginalFilter(tid)) {
+            Log("pid=%d failed to restore deferred seccomp filter", tid);
+            okay = false;
+        }
         if (item.second.awaitingInitialStop) {
             // The kernel has already placed a freshly forked child in ptrace-stop.
             int status = 0;
@@ -403,7 +407,7 @@ const char* ToString(GateResult result) {
 }
 
 GateResult RunGate(uid_t targetUid, const std::string& processName,
-                   const std::string& libraryPath, int timeoutMs) {
+                   const std::string& libraryPath, int timeoutMs, bool useSvc) {
     StartTime = Clock::now();
     if (processName.empty() || libraryPath.empty() || libraryPath[0] != '/' || timeoutMs <= 0) {
         return GateResult::InvalidArgument;
@@ -463,7 +467,6 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
             waitFailed = true;
             break;
         }
-
         // zygote64 main thread: only fork events and real signal stops are expected.
         if (tid == zygotePid) {
             if (WIFEXITED(status) || WIFSIGNALED(status)) {
@@ -499,7 +502,6 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
             }
             continue;
         }
-
         // A child that disappears before selection is simply dropped from tracking.
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
             children.erase(tid);
@@ -508,7 +510,6 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
         if (!WIFSTOPPED(status)) {
             continue;
         }
-
         auto inserted = children.try_emplace(tid);
         ChildState& child = inserted.first->second;
         // A fork child's first stop is the implicit PTRACE_EVENT_STOP/SIGSTOP
@@ -529,7 +530,6 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
             }
             continue;
         }
-
         // TRACESYSGOOD marks syscall stops with bit 0x80, keeping them distinct
         // from a real SIGTRAP delivered to the tracee.
         const int signalNumber = WSTOPSIG(status);
@@ -541,10 +541,12 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                 children.erase(tid);
                 continue;
             }
-
             if (!child.inSyscall) {
                 // Entry stop: remember x8 (syscall number) and inspect arguments.
                 child.inSyscall = true;
+                if (useSvc) {
+                    ReplaceSeccompInstall(tid, &registers);
+                }
                 child.lastSyscall = static_cast<long>(registers.regs[8]);
                 child.checkNameOnExit = child.lastSyscall == __NR_prctl &&
                                         registers.regs[0] == PR_SET_NAME;
@@ -553,7 +555,14 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                 // credentials/comm now describe the post-syscall state.
                 child.inSyscall = false;
                 bool shouldDetach = false;
-
+                if (useSvc && FinishSeccompInstall(tid, &registers)) {
+                    if (Continue(tid, 0, true) != 0) {
+                        Log("pid=%d PTRACE_SYSCALL failed: %s", tid, std::strerror(errno));
+                        ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
+                        children.erase(tid);
+                    }
+                    continue;
+                }
                 // After a successful setresuid, the effective UID is final. Release
                 // unrelated zygote children here instead of tracing them further.
                 if (child.lastSyscall == __NR_setresuid && registers.regs[0] == 0) {
@@ -600,6 +609,9 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                 }
 
                 if (shouldDetach) {
+                    if (!RestoreOriginalFilter(tid)) {
+                        Log("pid=%d failed to restore deferred seccomp filter", tid);
+                    }
                     // Detaching at a syscall-exit stop resumes the child normally.
                     if (ptrace(PTRACE_DETACH, tid, nullptr, nullptr) != 0) {
                         Log("pid=%d detach failed: %s", tid, std::strerror(errno));
@@ -635,7 +647,6 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
         Log("TIMEOUT waiting for uid=%u comm=%s", static_cast<unsigned int>(targetUid),
             expectedComm.c_str());
     }
-
     // Zygote and every other child must be running again before injection.
     // The target is excluded from cleanup and stays stopped for InjectPaused.
     const bool cleanupOkay = CleanupGate(zygotePid, &children, targetPid);
@@ -652,6 +663,14 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
     }
 
     if (targetPid != -1) {
+        if (useSvc && !StartTargetMonitor(targetPid)) {
+            Log("SVC_MONITOR_FAILED pid=%d", targetPid);
+            if (ptrace(PTRACE_DETACH, targetPid, nullptr, nullptr) != 0) {
+                Log("target pid=%d detach failed: %s", targetPid, std::strerror(errno));
+            }
+            Log("DONE result=svc_failed pid=%d", targetPid);
+            return GateResult::PtraceFailed;
+        }
         // The target is stopped at the PR_SET_NAME syscall exit and is still
         // traced by this process. InjectPaused performs remote dlopen and owns
         // the target from here: it detaches on completion, or kills the target
@@ -669,6 +688,11 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
         }
         Log("INJECT_OK pid=%d handle=0x%zx detail=%s",
             targetPid, static_cast<size_t>(outcome.handle), outcome.detail.c_str());
+        if (useSvc) {
+            Log("SVC_ACTIVE pid=%d", targetPid);
+            WaitForMonitor();
+            Log("SVC_DONE pid=%d", targetPid);
+        }
         Log("DONE result=target_found pid=%d", targetPid);
         return GateResult::TargetFound;
     }

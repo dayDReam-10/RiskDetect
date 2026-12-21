@@ -23,6 +23,6 @@ const char* ToString(GateResult result);
 // process name is set. After releasing every other tracee, it hands the still
 // stopped target to InjectPaused to load libraryPath, then reports the result.
 GateResult RunGate(uid_t targetUid, const std::string& processName,
-                   const std::string& libraryPath, int timeoutMs);
+                   const std::string& libraryPath, int timeoutMs, bool useSvc);
 
 }  // namespace riskdetect

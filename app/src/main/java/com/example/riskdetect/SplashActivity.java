@@ -4,39 +4,31 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
-import android.graphics.Typeface;
+import android.graphics.Canvas;
 import android.os.Bundle;
+import android.util.AttributeSet;
 import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.View;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 import android.widget.ImageView;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.util.ArrayList;
-import java.util.List;
-
-// Custom launch screen, shown before MainActivity. The artwork fades in, the
-// word "RiskDetect" fades left-to-right, the word moves to the top-left while the
-// artwork fades out, then the activity switches to the application list.
+// Launch screen: artwork fades in, the title is revealed left-to-right, then the
+// title glides to the exact position of MainActivity's header title.
 public class SplashActivity extends Activity {
-    private static final long REVEAL_DURATION_MS = 950L;   // left-to-right word fade
-    private static final long START_DELAY_MS = 700L;       // wait before revealing the word
-    private static final long IMAGE_FADE_IN_MS = 700L;     // artwork alpha 0 -> 1
-    private static final long IMAGE_FADE_OUT_MS = 800L;    // artwork alpha 1 -> 0
-    private static final long MOVE_DURATION_MS = 800L;     // title to top-left corner
-    private static final float REVEAL_OVERLAP = 4.0f;
+    private static final long REVEAL_DURATION_MS = 950L;
+    private static final long START_DELAY_MS = 700L;
+    private static final long IMAGE_FADE_IN_MS = 700L;
+    private static final long IMAGE_FADE_OUT_MS = 800L;
+    private static final long MOVE_DURATION_MS = 800L;
 
-    // One TextView per character lets each letter have its own alpha while a
-    // single LinearLayout is moved afterward.
-    private final List<TextView> titleLetters = new ArrayList<>();
     private View root;
     private ImageView artwork;
-    private LinearLayout titleGroup;
+    private RevealTextView title;
     private ValueAnimator revealAnimator;
     private boolean started;
     private boolean navigated;
@@ -48,80 +40,41 @@ public class SplashActivity extends Activity {
 
         root = findViewById(R.id.splash_root);
         artwork = findViewById(R.id.splash_art);
-        titleGroup = findViewById(R.id.splash_title);
+        title = findViewById(R.id.splash_title);
+        title.setReveal(0f);
 
-        buildTitle();
-        // Start fully transparent in the XML view's first frame, then fade in
-        // from prepareAndStart so the artwork never appears abruptly.
         artwork.setAlpha(0f);
         artwork.setTranslationY(-dp(84));
-        // Layout bounds are needed to place the title under the artwork and to
-        // compute its final translation to the upper-left corner.
         root.post(this::prepareAndStart);
     }
 
-    // Creates the word as individual TextViews, initially invisible.
-    private void buildTitle() {
-        titleGroup.removeAllViews();
-        titleGroup.setGravity(Gravity.CENTER);
-        String title = getString(R.string.app_name);
-        float size = TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_SP, 28f, getResources().getDisplayMetrics());
-
-        for (int i = 0; i < title.length(); i++) {
-            TextView letter = new TextView(this);
-            letter.setText(String.valueOf(title.charAt(i)));
-            letter.setTextColor(getColor(R.color.text_primary));
-            letter.setTextSize(TypedValue.COMPLEX_UNIT_PX, size);
-            letter.setTypeface(Typeface.DEFAULT_BOLD);
-            letter.setIncludeFontPadding(false);
-            letter.setAlpha(0f);
-            titleGroup.addView(letter, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-            titleLetters.add(letter);
-        }
-    }
-
-    // Runs after the first layout pass. It places the title under the artwork,
-    // fades the artwork in, then starts the delayed per-letter reveal.
     private void prepareAndStart() {
         if (started || isFinishing() || isDestroyed()) {
             return;
         }
         started = true;
 
-        // Place the word just below the artwork while it is still centered on screen.
+        // Place the word below the centered artwork during the intro.
         float artworkBottom = artwork.getTop() + artwork.getHeight() + artwork.getTranslationY();
-        titleGroup.setTranslationY(artworkBottom + dp(26) - titleGroup.getTop());
+        title.setTranslationY(artworkBottom + dp(26) - title.getTop());
 
-        // Final corner position relative to the root content area. Subtracting
-        // getLeft()/getTop() converts an absolute target into translation values.
-        final float targetX = dp(20) - titleGroup.getLeft();
-        final float targetY = dp(24) - titleGroup.getTop();
+        // Final position matches MainActivity exactly: the header uses the same
+        // 30sp bold TextView and 22dp start / 16dp top padding.
+        final float targetX = dp(22) - title.getLeft();
+        final float targetY = dp(16) - title.getTop();
 
-        // Native property animation: alpha is the only image transition.
         artwork.animate()
                 .alpha(1f)
                 .setDuration(IMAGE_FADE_IN_MS)
                 .setInterpolator(new DecelerateInterpolator(1.4f))
                 .start();
 
-        // A moving reveal front sweeps across the letters. Each letter fades over
-        // REVEAL_OVERLAP positions instead of switching on abruptly; the total
-        // animation lasts REVEAL_DURATION_MS and starts after START_DELAY_MS.
         revealAnimator = ValueAnimator.ofFloat(0f, 1f);
         revealAnimator.setDuration(REVEAL_DURATION_MS);
         revealAnimator.setStartDelay(START_DELAY_MS);
         revealAnimator.setInterpolator(new LinearInterpolator());
-        revealAnimator.addUpdateListener(animation -> {
-            float progress = (float) animation.getAnimatedValue();
-            float position = progress * (titleLetters.size() + REVEAL_OVERLAP);
-            for (int i = 0; i < titleLetters.size(); i++) {
-                float alpha = (position - i) / REVEAL_OVERLAP;
-                alpha = Math.max(0f, Math.min(1f, alpha));
-                titleLetters.get(i).setAlpha(alpha);
-            }
-        });
+        revealAnimator.addUpdateListener(animation ->
+                title.setReveal((float) animation.getAnimatedValue()));
         revealAnimator.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator animation) {
@@ -133,8 +86,6 @@ public class SplashActivity extends Activity {
         revealAnimator.start();
     }
 
-    // After the word is fully visible, move it to the top-left while the artwork
-    // fades out via alpha. Completion starts MainActivity with a cross-fade.
     private void moveTitleToCorner(float targetX, float targetY) {
         artwork.animate()
                 .alpha(0f)
@@ -142,7 +93,7 @@ public class SplashActivity extends Activity {
                 .setInterpolator(new AccelerateDecelerateInterpolator())
                 .start();
 
-        titleGroup.animate()
+        title.animate()
                 .translationX(targetX)
                 .translationY(targetY)
                 .setDuration(MOVE_DURATION_MS)
@@ -151,7 +102,6 @@ public class SplashActivity extends Activity {
                 .start();
     }
 
-    // Starts the real UI and removes the splash from the back stack.
     private void openMain() {
         if (navigated || isFinishing() || isDestroyed()) {
             return;
@@ -169,17 +119,43 @@ public class SplashActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        // Avoid leaking animator callbacks into a finishing activity. openMain()
-        // already sets navigated before finish, so cancel cannot navigate twice.
         if (revealAnimator != null) {
             revealAnimator.cancel();
         }
-        if (titleGroup != null) {
-            titleGroup.animate().cancel();
+        if (title != null) {
+            title.animate().cancel();
         }
         if (artwork != null) {
             artwork.animate().cancel();
         }
         super.onDestroy();
+    }
+
+    // A normal TextView with the same styling as the home header, clipped from
+    // left to right during the reveal. No per-letter views means the final glyph
+    // placement is identical to MainActivity's title.
+    public static class RevealTextView extends TextView {
+        private float reveal = 1f;
+
+        public RevealTextView(Context context, AttributeSet attrs) {
+            super(context, attrs);
+        }
+
+        public void setReveal(float value) {
+            reveal = Math.max(0f, Math.min(1f, value));
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            if (reveal >= 1f) {
+                super.onDraw(canvas);
+                return;
+            }
+            int saved = canvas.save();
+            canvas.clipRect(0, 0, getWidth() * reveal, getHeight());
+            super.onDraw(canvas);
+            canvas.restoreToCount(saved);
+        }
     }
 }
