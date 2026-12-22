@@ -147,28 +147,26 @@ void ReportHook(const char* type, const char* layer, const char* status,
     }
 
     const unsigned int times = CountHit(type, layer, status, path, operation, location);
-    // Repeated observations of the same site are aggregated. Emit on the first
-    // hit and at power-of-two milestones instead of flooding logcat every call.
-    if (times > 1 && (times & (times - 1)) != 0) {
-        Reporting = false;
-        return;
-    }
-    char output[2048];
-    int length = std::snprintf(output, sizeof(output),
-                               "[%s] {location: %s} %s times: %u\n",
-                               type, location_text, status, times);
-    Append(output, sizeof(output), &length, "check: %s %s\n", operation, path);
-    if (shown == 0) {
-        Append(output, sizeof(output), &length, "backtrace:\n  unavailable");
-    } else {
-        Append(output, sizeof(output), &length, "backtrace:\n");
-        for (int i = 0; i < shown; ++i) {
-            Append(output, sizeof(output), &length, "  #%d %s+0x%04lX\n",
-                   i, frames[i].module, static_cast<unsigned long>(frames[i].offset));
+    // Human-readable log stays throttled to power-of-two milestones, while the
+    // structured event is emitted on every update so UI counts stay exact.
+    const bool verbose = times == 1 || (times & (times - 1)) == 0;
+    if (verbose) {
+        char output[2048];
+        int length = std::snprintf(output, sizeof(output),
+                                   "[%s] {location: %s} %s times: %u\n",
+                                   type, location_text, status, times);
+        Append(output, sizeof(output), &length, "check: %s %s\n", operation, path);
+        if (shown == 0) {
+            Append(output, sizeof(output), &length, "backtrace:\n  unavailable");
+        } else {
+            Append(output, sizeof(output), &length, "backtrace:\n");
+            for (int i = 0; i < shown; ++i) {
+                Append(output, sizeof(output), &length, "  #%d %s+0x%04lX\n",
+                       i, frames[i].module, static_cast<unsigned long>(frames[i].offset));
+            }
         }
+        __android_log_print(ANDROID_LOG_INFO, "RiskDetectReport", "%s", output);
     }
-
-    __android_log_print(ANDROID_LOG_INFO, "RiskDetectReport", "%s", output);
 
     char frameText[MaxShownFrames][96];
     const char* stack[MaxShownFrames] = {};

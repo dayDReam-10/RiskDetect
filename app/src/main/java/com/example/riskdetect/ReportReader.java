@@ -9,6 +9,9 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 
 final class ReportReader implements Runnable {
@@ -50,9 +53,11 @@ final class ReportReader implements Runnable {
     @Override
     public void run() {
         try {
+            String since = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+                    .format(new Date());
             ProcessBuilder builder = new ProcessBuilder(
                     "su", "-c",
-                    "logcat -c && exec logcat -v raw -s RiskDetectEvent:V");
+                    "exec logcat -v raw -s RiskDetectEvent:V -T '" + since + "'");
             builder.redirectErrorStream(true);
             Process current = builder.start();
             process = current;

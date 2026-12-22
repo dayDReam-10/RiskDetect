@@ -360,7 +360,9 @@ bool CleanupGate(pid_t zygotePid, std::unordered_map<pid_t, ChildState>* childre
         }
         if (!RestoreOriginalFilter(tid)) {
             Log("pid=%d failed to restore deferred seccomp filter", tid);
+            kill(tid, SIGKILL);
             okay = false;
+            continue;
         }
         if (item.second.awaitingInitialStop) {
             // The kernel has already placed a freshly forked child in ptrace-stop.
@@ -449,7 +451,6 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
     std::string targetContext;
     uid_t targetSeenUid = 0;
     int targetSeccomp = -1;
-
     // Single event loop for zygote and all auto-attached children. SIGALRM
     // interrupts waitpid at the overall deadline; it does not poll in a tight loop.
     while (targetPid == -1 && !AlarmFired) {
@@ -611,6 +612,9 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                 if (shouldDetach) {
                     if (!RestoreOriginalFilter(tid)) {
                         Log("pid=%d failed to restore deferred seccomp filter", tid);
+                        kill(tid, SIGKILL);
+                        children.erase(tid);
+                        continue;
                     }
                     // Detaching at a syscall-exit stop resumes the child normally.
                     if (ptrace(PTRACE_DETACH, tid, nullptr, nullptr) != 0) {
@@ -665,8 +669,11 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
     if (targetPid != -1) {
         if (useSvc && !StartTargetMonitor(targetPid)) {
             Log("SVC_MONITOR_FAILED pid=%d", targetPid);
-            if (ptrace(PTRACE_DETACH, targetPid, nullptr, nullptr) != 0) {
-                Log("target pid=%d detach failed: %s", targetPid, std::strerror(errno));
+            // A USER_NOTIF filter may already be installed. Never resume the
+            // target without a live listener; terminate it while still stopped.
+            if (kill(targetPid, SIGKILL) != 0) {
+                Log("target pid=%d kill after monitor failure failed: %s",
+                    targetPid, std::strerror(errno));
             }
             Log("DONE result=svc_failed pid=%d", targetPid);
             return GateResult::PtraceFailed;

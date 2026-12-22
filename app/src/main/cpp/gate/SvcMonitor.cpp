@@ -354,9 +354,6 @@ void EmitSvcEvent(const char* type, pid_t pid, uintptr_t address, const char* pa
     const std::string location = ResolveLocation(pid, address);
     const std::string key = std::string(type) + "|" + location;
     const unsigned int times = ++counts[key];
-    if (times > 1 && (times & (times - 1)) != 0) {
-        return;
-    }
     ReportEvent reportEvent{};
     reportEvent.type = type;
     reportEvent.layer = "SVC";
@@ -513,10 +510,30 @@ bool FinishSeccompInstall(pid_t tid, user_pt_regs* registers) {
     return true;
 }
 
+bool EnsureNoNewPrivs(pid_t pid) {
+    uintptr_t svc = 0;
+    if (!FindSvcGadget(pid, &svc)) {
+        SvcLog("cannot find libc syscall gadget for nnp pid=%d", pid);
+        return false;
+    }
+    long result = -1;
+    if (!RawSyscall(pid, svc, __NR_prctl, PR_SET_NO_NEW_PRIVS, 1,
+                    0, 0, 0, 0, &result) || result != 0) {
+        SvcLog("PR_SET_NO_NEW_PRIVS failed pid=%d result=%ld errno=%d",
+               pid, result, errno);
+        return false;
+    }
+    return true;
+}
+
 bool RestoreOriginalFilter(pid_t tid) {
     auto found = Filters.find(tid);
     if (found == Filters.end() || !found->second.captured || found->second.restored) {
         return true;
+    }
+    if (!EnsureNoNewPrivs(tid)) {
+        SvcLog("cannot prepare non-target child for filter restore pid=%d", tid);
+        return false;
     }
     if (!InstallSavedFilter(tid, found->second)) {
         return false;
@@ -585,9 +602,6 @@ bool StartTargetMonitor(pid_t targetPid) {
     if (pidfd >= 0) {
         close(pidfd);
     }
-    long closeResult = -1;
-    RawSyscall(targetPid, svc, __NR_close, static_cast<uintptr_t>(listener),
-               0, 0, 0, 0, 0, &closeResult);
     RemoteMunmap(targetPid, svc, remote, mappingSize);
     if (supervisorFd < 0) {
         SvcLog("pidfd_getfd failed: %s", std::strerror(errno));
@@ -617,6 +631,15 @@ bool StartTargetMonitor(pid_t targetPid) {
         return false;
     }
     Supervisor.started = true;
+    // The supervisor owns its duplicate listener now. Only at this point is it
+    // safe to close the listener fd that lives in the target process.
+    long closeResult = -1;
+    RawSyscall(targetPid, svc, __NR_close, static_cast<uintptr_t>(listener),
+               0, 0, 0, 0, 0, &closeResult);
+    if (closeResult != 0) {
+        SvcLog("close target listener fd failed pid=%d result=%ld",
+               targetPid, closeResult);
+    }
     SvcLog("target monitor started pid=%d listener_fd=%d", targetPid, supervisorFd);
     return true;
 }
