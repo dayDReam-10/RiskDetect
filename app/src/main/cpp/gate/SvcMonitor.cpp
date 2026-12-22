@@ -352,7 +352,7 @@ std::string ResolveLocation(pid_t pid, uintptr_t address) {
 void EmitSvcEvent(const char* type, pid_t pid, uintptr_t address, const char* path) {
     static std::unordered_map<std::string, unsigned int> counts;
     const std::string location = ResolveLocation(pid, address);
-    const std::string key = std::string(type) + "|" + location;
+    const std::string key = std::string(type) + "|" + location + "|" + path + "|openat";
     const unsigned int times = ++counts[key];
     ReportEvent reportEvent{};
     reportEvent.type = type;
@@ -367,6 +367,94 @@ void EmitSvcEvent(const char* type, pid_t pid, uintptr_t address, const char* pa
     char event[1024];
     FormatReportEvent(event, sizeof(event), reportEvent);
     __android_log_print(ANDROID_LOG_INFO, "RiskDetectEvent", "%s", event);
+}
+
+bool IsFatalSignal(int signal) {
+    switch (signal) {
+        case SIGABRT:
+        case SIGALRM:
+        case SIGBUS:
+        case SIGFPE:
+        case SIGHUP:
+        case SIGILL:
+        case SIGINT:
+        case SIGKILL:
+        case SIGPIPE:
+        case SIGQUIT:
+        case SIGSEGV:
+        case SIGSYS:
+        case SIGTERM:
+        case SIGTRAP:
+        case SIGUSR1:
+        case SIGUSR2:
+        case SIGXCPU:
+        case SIGXFSZ:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void EmitSvcExitEvent(const char* operation, int detail, pid_t pid, uintptr_t address) {
+    static std::unordered_map<std::string, unsigned int> counts;
+    const std::string location = ResolveLocation(pid, address);
+    char label[32];
+    std::snprintf(label, sizeof(label), "%s(%d)", operation, detail);
+    const std::string key = std::string("Exit|") + location + "|" + label;
+    const unsigned int times = ++counts[key];
+    ReportEvent reportEvent{};
+    reportEvent.type = "Exit";
+    reportEvent.layer = "SVC";
+    reportEvent.status = "Detected";
+    reportEvent.times = times;
+    reportEvent.pid = pid;
+    reportEvent.tid = pid;
+    reportEvent.location = location.c_str();
+    reportEvent.path = label;
+    reportEvent.operation = operation;
+    char event[1024];
+    FormatReportEvent(event, sizeof(event), reportEvent);
+    __android_log_print(ANDROID_LOG_INFO, "RiskDetectEvent", "%s", event);
+}
+
+bool HandleTermination(seccomp_notif& request, seccomp_notif_resp& response) {
+    const unsigned int nr = request.data.nr;
+    if (nr == __NR_exit || nr == __NR_exit_group) {
+        const char* operation = nr == __NR_exit ? "exit" : "exit_group";
+        EmitSvcExitEvent(operation, static_cast<int>(request.data.args[0]),
+                         request.pid, request.data.instruction_pointer);
+        response.val = 0;
+        response.error = 0;
+        return true;
+    }
+    if (nr == __NR_kill || nr == __NR_tkill || nr == __NR_tgkill) {
+        const int signal = static_cast<int>(nr == __NR_kill ? request.data.args[1]
+                                                            : nr == __NR_tkill ? request.data.args[1]
+                                                                               : request.data.args[2]);
+        if (!IsFatalSignal(signal)) {
+            return false;
+        }
+        const char* operation = nr == __NR_kill ? "kill"
+                                : nr == __NR_tkill ? "tkill" : "tgkill";
+        EmitSvcExitEvent(operation, signal, request.pid,
+                         request.data.instruction_pointer);
+        response.error = -EPERM;
+        return true;
+    }
+    if (nr == __NR_rt_sigqueueinfo || nr == __NR_rt_tgsigqueueinfo) {
+        const int signal = static_cast<int>(nr == __NR_rt_sigqueueinfo
+                ? request.data.args[1] : request.data.args[2]);
+        if (!IsFatalSignal(signal)) {
+            return false;
+        }
+        const char* operation = nr == __NR_rt_sigqueueinfo
+                ? "rt_sigqueueinfo" : "rt_tgsigqueueinfo";
+        EmitSvcExitEvent(operation, signal, request.pid,
+                         request.data.instruction_pointer);
+        response.error = -EPERM;
+        return true;
+    }
+    return false;
 }
 
 void* SupervisorMain(void*) {
@@ -422,9 +510,16 @@ void* SupervisorMain(void*) {
                 }
             }
         }
-
         seccomp_notif_resp response{};
         response.id = request.id;
+        if (HandleTermination(request, response)) {
+            if (ioctl(Supervisor.listenerFd, SECCOMP_IOCTL_NOTIF_SEND, &response) != 0 &&
+                errno != ENOENT) {
+                SvcLog("NOTIF_SEND failed: %s", std::strerror(errno));
+                break;
+            }
+            continue;
+        }
         response.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
         if (ioctl(Supervisor.listenerFd, SECCOMP_IOCTL_NOTIF_SEND, &response) != 0 &&
             errno != ENOENT) {
@@ -558,6 +653,20 @@ bool StartTargetMonitor(pid_t targetPid) {
     sock_filter filter[] = {
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_exit, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_exit_group, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kill, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tkill, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tgkill, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigqueueinfo, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_tgsigqueueinfo, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };

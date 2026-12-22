@@ -41,6 +41,7 @@ struct ChildState {
     bool inSyscall = false;           // toggles between syscall-entry and exit stops
     bool uidMatched = false;          // avoids printing the uid match more than once
     bool nameMismatchLogged = false;  // avoids repeating a non-target name report
+    bool selinuxDone = false;         // PR_SET_NAME exit: setcontext has completed
     long lastSyscall = -1;            // syscall number captured at the entry stop
     bool checkNameOnExit = false;     // this syscall is prctl(PR_SET_NAME)
 };
@@ -322,7 +323,8 @@ bool DetachTracee(pid_t tid, bool clearOptions) {
 // Releases zygote and every child except keepPid. New fork events that were
 // already queued are recovered before removing TRACEFORK from zygote. Children
 // still waiting on their initial fork stop are detached directly.
-bool CleanupGate(pid_t zygotePid, std::unordered_map<pid_t, ChildState>* children, pid_t keepPid) {
+bool CleanupGate(pid_t zygotePid, std::unordered_map<pid_t, ChildState>* children,
+                 pid_t keepPid, bool useSvc) {
     bool okay = true;
     if (zygotePid > 0) {
         int status = 0;
@@ -356,6 +358,12 @@ bool CleanupGate(pid_t zygotePid, std::unordered_map<pid_t, ChildState>* childre
     for (auto& item : *children) {
         const pid_t tid = item.first;
         if (tid == keepPid) {
+            continue;
+        }
+        if (useSvc && !item.second.selinuxDone) {
+            Log("pid=%d killed: SELinux transition not complete", tid);
+            kill(tid, SIGKILL);
+            okay = false;
             continue;
         }
         if (!RestoreOriginalFilter(tid)) {
@@ -570,9 +578,14 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                     uid_t currentUid = 0;
                     if (ReadStatus(tid, &currentUid, nullptr, nullptr)) {
                         if (currentUid != targetUid) {
-                            Log("skip pid=%d uid=%u (not target)", tid,
-                                static_cast<unsigned int>(currentUid));
-                            shouldDetach = true;
+                            if (useSvc) {
+                                Log("skip pid=%d uid=%u (wait for PR_SET_NAME)",
+                                    tid, static_cast<unsigned int>(currentUid));
+                            } else {
+                                Log("skip pid=%d uid=%u (not target)", tid,
+                                    static_cast<unsigned int>(currentUid));
+                                shouldDetach = true;
+                            }
                         } else if (!child.uidMatched) {
                             child.uidMatched = true;
                             Log("uid-match pid=%d uid=%u comm=%s", tid,
@@ -586,6 +599,7 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                 // this exit stop is after the domain change and before app code.
                 if (child.checkNameOnExit && !shouldDetach) {
                     child.checkNameOnExit = false;
+                    child.selinuxDone = true;
                     uid_t currentUid = 0;
                     int seccomp = -1;
                     const std::string comm = ReadComm(tid);
@@ -606,6 +620,23 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                         Log("name-mismatch pid=%d uid=%u comm=%s expected=%s", tid,
                             static_cast<unsigned int>(currentUid), comm.c_str(),
                             expectedComm.c_str());
+                    }
+                    if (useSvc) {
+                        if (!RestoreOriginalFilter(tid)) {
+                            Log("pid=%d failed to restore filter after PR_SET_NAME", tid);
+                            kill(tid, SIGKILL);
+                            children.erase(tid);
+                            continue;
+                        }
+                        Log("skip pid=%d comm=%s (restored after PR_SET_NAME)",
+                            tid, comm.c_str());
+                        if (ptrace(PTRACE_DETACH, tid, nullptr, nullptr) != 0) {
+                            Log("pid=%d detach after name failed: %s",
+                                tid, std::strerror(errno));
+                            kill(tid, SIGKILL);
+                        }
+                        children.erase(tid);
+                        continue;
                     }
                 }
 
@@ -653,7 +684,7 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
     }
     // Zygote and every other child must be running again before injection.
     // The target is excluded from cleanup and stays stopped for InjectPaused.
-    const bool cleanupOkay = CleanupGate(zygotePid, &children, targetPid);
+    const bool cleanupOkay = CleanupGate(zygotePid, &children, targetPid, useSvc);
     if (!cleanupOkay) {
         // Do not inject while another tracee may still be frozen. Release the
         // target too, so this failure leaves no stopped process behind.

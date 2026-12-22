@@ -1,4 +1,5 @@
 #include "ContentCheck.h"
+#include "MapsSpoof.h"
 
 #include "../report/Report.h"
 
@@ -22,6 +23,7 @@ struct ContentEntry {
     char operation[16] = {};
     char tail[24] = {};
     size_t tailLen = 0;
+    off64_t spoofOffset = 0;
 };
 
 ContentEntry Entries[MaxEntries];
@@ -101,6 +103,7 @@ void TrackContentFd(int fd, const char* type, const char* path) {
         std::snprintf(slot->path, sizeof(slot->path), "%s", path);
         slot->tailLen = 0;
         slot->operation[0] = '\0';
+        slot->spoofOffset = 0;
     }
     pthread_mutex_unlock(&Lock);
 }
@@ -200,4 +203,43 @@ void FinishContentRead(int fd, const char* operation) {
     if (passed) {
         ReportHook(type, "Native", "Passed", path, operation);
     }
+}
+
+bool ReadMapsSpoof(int fd, void* buffer, size_t count, off64_t offset,
+                   bool sequential, ssize_t* result) {
+    if (result == nullptr || !HasMapsBaseline()) {
+        return false;
+    }
+    pthread_mutex_lock(&Lock);
+    for (ContentEntry& entry : Entries) {
+        if (!entry.used || entry.fd != fd || entry.kind != 1) {
+            continue;
+        }
+        const off64_t current = sequential ? entry.spoofOffset : offset;
+        const size_t taken = ReadMapsBaseline(current, buffer, count);
+        if (sequential) {
+            entry.spoofOffset += static_cast<off64_t>(taken);
+        }
+        *result = static_cast<ssize_t>(taken);
+        pthread_mutex_unlock(&Lock);
+        return true;
+    }
+    pthread_mutex_unlock(&Lock);
+    return false;
+}
+
+bool IsMapsSpoofFd(int fd) {
+    if (!HasMapsBaseline()) {
+        return false;
+    }
+    bool found = false;
+    pthread_mutex_lock(&Lock);
+    for (const ContentEntry& entry : Entries) {
+        if (entry.used && entry.fd == fd && entry.kind == 1) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&Lock);
+    return found;
 }

@@ -30,6 +30,7 @@ final class GateRunner implements Runnable {
     private final String helperPath;
     private final String agentPath;
     private final boolean svc;
+    private final boolean bypass;
     private final Handler mainHandler;
     private final Listener listener;
     private final AtomicBoolean finished = new AtomicBoolean(false);
@@ -37,7 +38,7 @@ final class GateRunner implements Runnable {
     private volatile boolean cancelled;
 
     GateRunner(String packageName, int uid, String processName, String helperPath,
-               String agentPath, boolean svc,
+               String agentPath, boolean svc, boolean bypass,
                Handler mainHandler, Listener listener) {
         this.packageName = packageName;
         this.uid = uid;
@@ -45,6 +46,7 @@ final class GateRunner implements Runnable {
         this.helperPath = helperPath;
         this.agentPath = agentPath;
         this.svc = svc;
+        this.bypass = bypass;
         this.mainHandler = mainHandler;
         this.listener = listener;
     }
@@ -79,6 +81,7 @@ final class GateRunner implements Runnable {
             return;
         }
 
+        captureMapsBaseline();
         Process helper = null;
         try {
             String command = "am force-stop " + quote(packageName)
@@ -155,6 +158,45 @@ final class GateRunner implements Runnable {
             if (helper != null && helper.isAlive()) {
                 helper.destroy();
             }
+        }
+    }
+
+    private void captureMapsBaseline() {
+        String baseline = "/data/local/tmp/riskdetect_maps.txt";
+        if (!bypass) {
+            try {
+                new ProcessBuilder("su", "-c", "rm -f " + quote(baseline))
+                        .start().waitFor();
+            } catch (Exception e) {
+                Log.w(Tag, "Maps baseline cleanup error", e);
+            }
+            return;
+        }
+        String command = "am force-stop " + quote(packageName)
+                + " && rm -f " + quote(baseline)
+                + " && monkey -p " + quote(packageName)
+                + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"
+                + " && sleep 2"
+                + " && for p in $(pidof " + quote(processName) + "); do "
+                + "cat /proc/$p/maps > " + quote(baseline) + "; break; done"
+                + " && chmod 644 " + quote(baseline)
+                + " && [ -s " + quote(baseline) + " ]";
+        try {
+            ProcessBuilder builder = new ProcessBuilder("su", "-c", command);
+            builder.redirectErrorStream(true);
+            Process baselineProcess = builder.start();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    baselineProcess.getInputStream(), StandardCharsets.UTF_8))) {
+                while (reader.readLine() != null) {
+                    // Drain output so the root shell cannot block.
+                }
+            }
+            int exit = baselineProcess.waitFor();
+            if (exit != 0) {
+                Log.w(Tag, "Maps baseline capture failed, continuing without spoof: " + exit);
+            }
+        } catch (Exception e) {
+            Log.w(Tag, "Maps baseline capture error", e);
         }
     }
 

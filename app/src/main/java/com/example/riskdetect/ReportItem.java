@@ -32,6 +32,6 @@ final class ReportItem {
     }
 
     String key() {
-        return type + "|" + layer + "|" + status + "|" + location;
+        return type + "|" + layer + "|" + status + "|" + location + "|" + path + "|" + operation;
     }
 }

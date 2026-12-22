@@ -14,6 +14,8 @@ target_sources(agent PRIVATE
         agent/hook/Hook.cpp
         agent/detect/ContentCheck.cpp
         agent/detect/HookFlow.cpp
+        agent/detect/MapsSpoof.cpp
+        agent/detect/TerminationGuard.cpp
         common/ReportEvent.cpp
         agent/hook/NativeHook.cpp
         agent/hook/engine/InlineHook.cpp

@@ -26,6 +26,8 @@
     <string name="target_empty">未选择目标</string>
     <string name="target_hint">选择一个应用开始构建分析会话</string>
     <string name="select_app">选择应用</string>
+    <string name="bypass_off">反检测绕过：关闭</string>
+    <string name="bypass_on">反检测绕过：开启</string>
     <string name="picker_title">选择目标应用</string>
     <string name="back">返回</string>
     <string name="target_meta">UID %1$d · %2$s</string>

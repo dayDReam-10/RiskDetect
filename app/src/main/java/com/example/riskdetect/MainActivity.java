@@ -65,12 +65,14 @@ public class MainActivity extends Activity {
     private boolean nativeSelected = true;
     private boolean javaSelected;
     private boolean svcSelected;
+    private boolean bypassEnabled;
     private TextView targetLabel;
     private TextView targetPackage;
     private TextView targetMeta;
     private ImageView targetIcon;
     private Button chooseButton;
     private Button startButton;
+    private Button bypassButton;
     private Button exportButton;
     private TextView gateStatusText;
     private TextView reportSummary;
@@ -128,6 +130,7 @@ public class MainActivity extends Activity {
         targetIcon = findViewById(R.id.target_icon);
         chooseButton = findViewById(R.id.choose_button);
         startButton = findViewById(R.id.start_button);
+        bypassButton = findViewById(R.id.bypass_button);
         exportButton = findViewById(R.id.export_button);
         gateStatusText = findViewById(R.id.gate_status);
         reportSummary = findViewById(R.id.report_summary);
@@ -189,6 +192,10 @@ public class MainActivity extends Activity {
                 startGate(selectedEntry);
             }
         });
+        bypassButton.setOnClickListener(v -> {
+            bypassEnabled = !bypassEnabled;
+            updateBypassButton();
+        });
         findViewById(R.id.nav_home).setOnClickListener(v -> showHome());
         findViewById(R.id.nav_about).setOnClickListener(v -> showAbout());
         exportButton.setOnClickListener(v -> beginExport());
@@ -219,6 +226,7 @@ public class MainActivity extends Activity {
 
         updateTargetCard();
         updateLayerSelection();
+        updateBypassButton();
         updateReportUi();
         showHome();
         loadApps();
@@ -396,6 +404,11 @@ public class MainActivity extends Activity {
         layerSvc.setSelected(svcSelected);
     }
 
+    private void updateBypassButton() {
+        bypassButton.setText(bypassEnabled ? R.string.bypass_on : R.string.bypass_off);
+        bypassButton.setTextColor(getColor(bypassEnabled ? R.color.accent : R.color.text_primary));
+    }
+
     private void loadApps() {
         if (loading) {
             return;
@@ -551,7 +564,7 @@ public class MainActivity extends Activity {
 
         GateRunner runner = new GateRunner(
                 entry.packageName, entry.uid, entry.processName,
-                helper.getAbsolutePath(), agent.getAbsolutePath(), svcSelected,
+                helper.getAbsolutePath(), agent.getAbsolutePath(), svcSelected, bypassEnabled,
                 mainHandler, new GateRunner.Listener() {
                     @Override
                     public void onArmed() {

@@ -72,7 +72,9 @@ unsigned int CountHit(const char* type, const char* layer, const char* status,
         if (entry.location == location &&
             std::strcmp(entry.type, type) == 0 &&
             std::strcmp(entry.layer, layer) == 0 &&
-            std::strcmp(entry.status, status) == 0) {
+            std::strcmp(entry.status, status) == 0 &&
+            std::strcmp(entry.path, path) == 0 &&
+            std::strcmp(entry.operation, operation) == 0) {
             const unsigned int times = ++entry.times;
             pthread_mutex_unlock(&CountLock);
             return times;
