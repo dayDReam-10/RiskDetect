@@ -12,47 +12,6 @@ RiskDetect is an on-device Android risk-control analysis tool. It observes how a
 
 ## Architecture
 
-### Layout
-
-```text
-app/src/main/cpp/
-├── agent/
-│   ├── agent.cpp
-│   ├── engine/
-│   │   ├── common/
-│   │   │   ├── Arch.h
-│   │   │   └── InlineHook.h
-│   │   ├── Arm32/
-│   │   │   ├── ArtResolver.cpp
-│   │   │   └── InlineHook.cpp
-│   │   └── Arm64/
-│   │       ├── ArtResolver.cpp
-│   │       └── InlineHook.cpp
-│   └── hooks/
-│       ├── Java/
-│       │   └── JavaHook.cpp
-│       ├── Native/
-│       │   └── NativeHook.cpp
-│       └── SVC/
-│           ├── SVC.h
-│           ├── SvcMonitor.cpp
-│           └── SvcProbe.cpp
-├── gate/
-│   └── SpawnGate.cpp
-├── injector/
-│   ├── remote_inject.cpp
-│   └── remote_inject.h
-├── report/
-│   ├── Report.cpp
-│   ├── Report.h
-│   └── ReportEvent.cpp
-├── rules/
-│   ├── PathRule.cpp
-│   └── PathRule.h
-├── CMakeLists.txt
-└── native-lib.cpp
-```
-
 | Layer | Module | Responsibility | Connects to |
 | --- | --- | --- | --- |
 | Control | `app/src/main/java/com/example/riskdetect/` | Target picker, session control, live report view, Markdown export | `GateRunner`, `ReportEvent` |
