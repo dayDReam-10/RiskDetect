@@ -12,22 +12,64 @@ RiskDetect is an on-device Android risk-control analysis tool. It observes how a
 
 ## Architecture
 
+### Layout
+
+```text
+app/src/main/cpp/
+├── agent/
+│   ├── agent.cpp
+│   ├── engine/
+│   │   ├── common/
+│   │   │   ├── Arch.h
+│   │   │   └── InlineHook.h
+│   │   ├── Arm32/
+│   │   │   ├── ArtResolver.cpp
+│   │   │   └── InlineHook.cpp
+│   │   └── Arm64/
+│   │       ├── ArtResolver.cpp
+│   │       └── InlineHook.cpp
+│   └── hooks/
+│       ├── Java/
+│       │   └── JavaHook.cpp
+│       ├── Native/
+│       │   └── NativeHook.cpp
+│       └── SVC/
+│           ├── SVC.h
+│           ├── SvcMonitor.cpp
+│           └── SvcProbe.cpp
+├── gate/
+│   └── SpawnGate.cpp
+├── injector/
+│   ├── remote_inject.cpp
+│   └── remote_inject.h
+├── report/
+│   ├── Report.cpp
+│   ├── Report.h
+│   └── ReportEvent.cpp
+├── rules/
+│   ├── PathRule.cpp
+│   └── PathRule.h
+├── CMakeLists.txt
+└── native-lib.cpp
+```
+
 | Layer | Module | Responsibility | Connects to |
 | --- | --- | --- | --- |
 | Control | `app/src/main/java/com/example/riskdetect/` | Target picker, session control, live report view, Markdown export | `GateRunner`, `ReportEvent` |
-| Gate | `gate/SpawnGate.*` | Find `zygote64`, capture children, filter by UID and process name, hold the target | `SvcMonitor`, `InjectPaused` |
-| Gate | `gate/SvcMonitor.*` | Defer the zygote seccomp filter, install USER_NOTIF, own the listener, handle syscalls | `SpawnGate`, `ReportEvent` |
-| Injection | `injector/RemoteInject` | Remote `dlopen` in a stopped ARM64 process and restore its execution state | `libagent.so` |
-| Agent | `agent/hook` | Hook registry, Native wrappers, inline trampoline engine | `agent/rules` |
-| Agent | `agent/detect` | Enter/Leave decisions, fd and content checks, termination guard, maps baseline mode | `agent/report` |
-| Agent | `agent/rules` | Path to checkpoint classification | Hook and detect modules |
-| Java | Java/ART observation | ART-level method observation and Java check classification | `common/ReportEvent` |
-| Reporting | `agent/report` | Location aggregation, stack collection, readable logs | `common/ReportEvent` |
-| Reporting | `common/ReportEvent` | Shared event layout and serialization for Native, Java, and SVC | App report view |
+| Gate | `gate/SpawnGate.cpp` | Command-line entry, zygote fork capture, target filtering, injection handoff | `agent/hooks/SVC`, `injector` |
+| SVC | `agent/hooks/SVC/SvcMonitor.cpp` | Defer the zygote seccomp filter, install USER_NOTIF, own the listener, handle syscalls | `report/Report.h` |
+| Injection | `injector/remote_inject.cpp` | Remote `dlopen` in a stopped target process and restore its execution state | `libagent.so`, `agent/engine/common/Arch.h` |
+| Agent | `agent/agent.cpp` | Layer configuration and hook installation entry | Native, Java hooks |
+| Native | `agent/hooks/Native/NativeHook.cpp` | Native hooks, risk event handling, fd/content checks, termination guard | `agent/engine`, `rules`, `report` |
+| Java | `agent/hooks/Java/JavaHook.cpp` | ART-level method observation and Java risk classification | `agent/engine`, `report` |
+| Engine | `agent/engine/Arm32`, `Arm64`, `common` | ABI-specific inline hooks and ART symbol resolution | Native and Java hooks |
+| Reporting | `report/Report.cpp`, `report/Report.h` | Location aggregation, stack collection, readable logs | App report view |
+| Reporting | `report/ReportEvent.cpp` | Shared event layout and serialization for Native, Java, and SVC | Gate, SVC, app report view |
+| Rules | `rules/PathRule.cpp`, `rules/PathRule.h` | Path, property, command, and port classification | Native hooks, SVC |
 
 ## Requirements
 
-- Rooted arm64 Android device with `zygote64`
+- Rooted Android device with `zygote64` (arm64) or `zygote` (armeabi-v7a)
 - Android 13 / API 33 verified
 - Root helper needs ptrace permission
 - SVC observation needs seccomp USER_NOTIF support
@@ -40,9 +82,8 @@ RiskDetect is an on-device Android risk-control analysis tool. It observes how a
    - `Native`: native hooks, path checks, content checks, termination guard
    - `Java`: ART-level method and Java check observation
    - `SVC`: seccomp USER_NOTIF syscall observation
-4. Optionally enable the maps baseline switch on the Home screen
-5. Press `Start Detect`
-6. Open the live report, tap a row to expand its stack, and export Markdown when needed
+4. Press `Start Detect`
+5. Open the live report, tap a row to expand its stack, and export Markdown when needed
 
 With all observation layers off, `Start Detect` performs a normal launch.
 
@@ -79,7 +120,6 @@ adb logcat -s RiskDetectGate RiskDetectHook RiskDetectAgent RiskDetectEvent
 | `TARGET pid=...` | the gate matched the target process |
 | `INJECT_OK` | remote `dlopen` succeeded |
 | `SVC_ACTIVE` | the seccomp supervisor is active |
-| `RiskDetectMaps: BASELINE_READY` | maps baseline loaded |
 | `RiskDetectEvent: ...` | structured report event |
 
 ## Contributing

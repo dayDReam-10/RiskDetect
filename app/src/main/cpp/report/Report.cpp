@@ -1,5 +1,4 @@
 #include "Report.h"
-#include "../../common/ReportEvent.h"
 
 #include <android/log.h>
 #include <dlfcn.h>
@@ -69,12 +68,7 @@ unsigned int CountHit(const char* type, const char* layer, const char* status,
     pthread_mutex_lock(&CountLock);
     for (int i = 0; i < CountSize; ++i) {
         CountEntry& entry = Counts[i];
-        if (entry.location == location &&
-            std::strcmp(entry.type, type) == 0 &&
-            std::strcmp(entry.layer, layer) == 0 &&
-            std::strcmp(entry.status, status) == 0 &&
-            std::strcmp(entry.path, path) == 0 &&
-            std::strcmp(entry.operation, operation) == 0) {
+        if (entry.location == location) {
             const unsigned int times = ++entry.times;
             pthread_mutex_unlock(&CountLock);
             return times;

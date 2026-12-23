@@ -26,6 +26,7 @@ import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.ListView;
 import android.widget.ProgressBar;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -63,17 +64,16 @@ public class MainActivity extends Activity {
     private View layerJava;
     private View layerSvc;
     private boolean nativeSelected = true;
-    private boolean javaSelected;
-    private boolean svcSelected;
-    private boolean bypassEnabled;
+    private boolean javaSelected = true;
+    private boolean svcSelected = true;
     private TextView targetLabel;
     private TextView targetPackage;
     private TextView targetMeta;
     private ImageView targetIcon;
     private Button chooseButton;
     private Button startButton;
-    private Button bypassButton;
     private Button exportButton;
+    private TextView reportFilter;
     private TextView gateStatusText;
     private TextView reportSummary;
     private TextView homeReportSummary;
@@ -106,6 +106,12 @@ public class MainActivity extends Activity {
     private AppEntry selectedEntry;
     private List<AppEntry> allApps = Collections.emptyList();
     private final List<ReportItem> reportItems = new ArrayList<>();
+    private final List<ReportItem> filteredReportItems = new ArrayList<>();
+    private String reportStatusFilter;
+    private static final int FilterAll = 1;
+    private static final int FilterDetected = 2;
+    private static final int FilterObserved = 3;
+    private static final int FilterPassed = 4;
     private String pendingExport;
 
     @Override
@@ -130,8 +136,8 @@ public class MainActivity extends Activity {
         targetIcon = findViewById(R.id.target_icon);
         chooseButton = findViewById(R.id.choose_button);
         startButton = findViewById(R.id.start_button);
-        bypassButton = findViewById(R.id.bypass_button);
         exportButton = findViewById(R.id.export_button);
+        reportFilter = findViewById(R.id.report_filter);
         gateStatusText = findViewById(R.id.gate_status);
         reportSummary = findViewById(R.id.report_summary);
         homeReportSummary = findViewById(R.id.home_report_summary);
@@ -156,7 +162,7 @@ public class MainActivity extends Activity {
         mainHandler = new Handler(Looper.getMainLooper());
         adapter = new AppListAdapter(this);
         appList.setAdapter(adapter);
-        reportAdapter = new ReportAdapter(this, reportItems);
+        reportAdapter = new ReportAdapter(this, filteredReportItems);
         reportList.setAdapter(reportAdapter);
         reportReader = new ReportReader(mainHandler, this::onReport);
         appList.setOnItemClickListener((parent, view, position, id) -> {
@@ -167,6 +173,7 @@ public class MainActivity extends Activity {
             showHome();
         });
         reportList.setOnItemClickListener((parent, view, position, id) -> reportAdapter.toggle(position));
+        reportFilter.setOnClickListener(v -> showReportFilterMenu());
         chooseButton.setOnClickListener(v -> showPicker());
         pickerBack.setOnClickListener(v -> showHome());
         reportBack.setOnClickListener(v -> showHome());
@@ -191,10 +198,6 @@ public class MainActivity extends Activity {
             } else {
                 startGate(selectedEntry);
             }
-        });
-        bypassButton.setOnClickListener(v -> {
-            bypassEnabled = !bypassEnabled;
-            updateBypassButton();
         });
         findViewById(R.id.nav_home).setOnClickListener(v -> showHome());
         findViewById(R.id.nav_about).setOnClickListener(v -> showAbout());
@@ -226,7 +229,6 @@ public class MainActivity extends Activity {
 
         updateTargetCard();
         updateLayerSelection();
-        updateBypassButton();
         updateReportUi();
         showHome();
         loadApps();
@@ -404,11 +406,6 @@ public class MainActivity extends Activity {
         layerSvc.setSelected(svcSelected);
     }
 
-    private void updateBypassButton() {
-        bypassButton.setText(bypassEnabled ? R.string.bypass_on : R.string.bypass_off);
-        bypassButton.setTextColor(getColor(bypassEnabled ? R.color.accent : R.color.text_primary));
-    }
-
     private void loadApps() {
         if (loading) {
             return;
@@ -538,16 +535,14 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        File libDir = new File(getApplicationInfo().nativeLibraryDir);
-        File helper = new File(libDir, "libspawn_gate.so");
-        File agent = new File(libDir, "libagent.so");
-        if (!helper.isFile() || !agent.isFile()) {
-            String missing = !helper.isFile() ? "libspawn_gate.so" : "libagent.so";
-            String message = getString(R.string.gate_missing, missing);
-            gateStatusText.setText(message);
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        AbiSupport.Paths staged = AbiSupport.prepare(this, entry.packageName);
+        if (staged.error != null) {
+            gateStatusText.setText(staged.error);
+            Toast.makeText(this, staged.error, Toast.LENGTH_SHORT).show();
             return;
         }
+        File helper = new File(staged.helperPath);
+        File agent = new File(staged.agentPath);
 
         gateRunning = true;
         startButton.setEnabled(false);
@@ -564,7 +559,8 @@ public class MainActivity extends Activity {
 
         GateRunner runner = new GateRunner(
                 entry.packageName, entry.uid, entry.processName,
-                helper.getAbsolutePath(), agent.getAbsolutePath(), svcSelected, bypassEnabled,
+                helper.getAbsolutePath(), agent.getAbsolutePath(), staged.cleanupPath,
+                nativeSelected, javaSelected, svcSelected,
                 mainHandler, new GateRunner.Listener() {
                     @Override
                     public void onArmed() {
@@ -622,11 +618,7 @@ public class MainActivity extends Activity {
         }
         for (ReportItem existing : reportItems) {
             if (existing.key().equals(item.key())) {
-                existing.times = item.times;
-                if (!item.stack.isEmpty()) {
-                    existing.stack.clear();
-                    existing.stack.addAll(item.stack);
-                }
+                existing.mergeFrom(item);
                 updateReportUi();
                 return;
             }
@@ -650,8 +642,46 @@ public class MainActivity extends Activity {
         }
         reportSummary.setText(getString(R.string.report_summary, detected, passed, observed));
         homeReportSummary.setText(getString(R.string.report_summary, detected, passed, observed));
-        reportEmpty.setVisibility(reportItems.isEmpty() ? View.VISIBLE : View.GONE);
+        filteredReportItems.clear();
+        for (ReportItem item : reportItems) {
+            if (reportStatusFilter == null || reportStatusFilter.equals(item.status)) {
+                filteredReportItems.add(item);
+            }
+        }
+        reportEmpty.setVisibility(filteredReportItems.isEmpty() ? View.VISIBLE : View.GONE);
+        reportEmpty.setText(reportItems.isEmpty() ? R.string.report_empty : R.string.report_empty_filter);
         reportAdapter.notifyDataSetChanged();
+    }
+
+    private void showReportFilterMenu() {
+        PopupMenu menu = new PopupMenu(this, reportFilter);
+        menu.getMenu().add(0, FilterAll, 0, getString(R.string.report_filter_menu_all));
+        menu.getMenu().add(0, FilterDetected, 1, getString(R.string.report_filter_menu_detected));
+        menu.getMenu().add(0, FilterObserved, 2, getString(R.string.report_filter_menu_observed));
+        menu.getMenu().add(0, FilterPassed, 3, getString(R.string.report_filter_menu_passed));
+        menu.setOnMenuItemClickListener(item -> {
+            switch (item.getItemId()) {
+                case FilterDetected:
+                    reportStatusFilter = "Detected";
+                    reportFilter.setText(R.string.report_filter_detected);
+                    break;
+                case FilterObserved:
+                    reportStatusFilter = "Observed";
+                    reportFilter.setText(R.string.report_filter_observed);
+                    break;
+                case FilterPassed:
+                    reportStatusFilter = "Passed";
+                    reportFilter.setText(R.string.report_filter_passed);
+                    break;
+                default:
+                    reportStatusFilter = null;
+                    reportFilter.setText(R.string.report_filter_all);
+                    break;
+            }
+            updateReportUi();
+            return true;
+        });
+        menu.show();
     }
 
     private void beginExport() {

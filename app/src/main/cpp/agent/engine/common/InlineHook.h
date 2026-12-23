@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 // Minimal arm64 inline-hook installer.
 //
 // It patches the first 16 bytes of target with an absolute jump to replacement:
@@ -27,3 +29,4 @@
 //   - only one hook per address, no unhook, and no thread suspension;
 //   - install during the early single-threaded startup window.
 bool InstallInlineHook(void* target, void* replacement, void** original);
+uintptr_t ResolveArtSymbol(const char* wanted);

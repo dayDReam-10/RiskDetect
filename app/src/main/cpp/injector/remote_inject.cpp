@@ -1,4 +1,5 @@
 #include "remote_inject.h"
+#include "agent/engine/common/Arch.h"
 
 #include <asm/ptrace.h>
 #include <dlfcn.h>
@@ -43,8 +44,12 @@ const size_t MaxLibraryPath = 480;
 // call_sp while the path stays safely above it.
 const uintptr_t PathBelowStack = 0x800;
 const uintptr_t CallStackBelowStack = 0x1000;
-// Encoding of the AArch64 instruction "BRK #0".
+#if defined(__aarch64__)
 const uint32_t Arm64Brk0 = 0xD4200000u;
+#else
+const uint32_t ArmBkpt0 = 0xE1200070u;
+const uint16_t ThumbBkpt0 = 0xBE00u;
+#endif
 
 // One line of /proc/<pid>/maps.
 struct Mapping {
@@ -283,30 +288,18 @@ StopResult WaitStop(pid_t tid, int timeout_ms, int* status, int* error_number) {
     }
 }
 
-bool GetRegs(pid_t tid, user_pt_regs* registers, int* error_number) {
-    iovec view{registers, sizeof(*registers)};
+bool GetRegs(pid_t tid, NativeRegs* registers, int* error_number) {
     errno = 0;
-    const long result = ptrace(
-            PTRACE_GETREGSET, tid,
-            reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)), &view);
-    if (result != 0) {
+    if (!ReadNativeRegs(tid, registers)) {
         *error_number = errno;
-        return false;
-    }
-    if (view.iov_len != sizeof(*registers)) {
-        *error_number = EIO;
         return false;
     }
     return true;
 }
 
-bool SetRegs(pid_t tid, const user_pt_regs& registers, int* error_number) {
-    iovec view{const_cast<user_pt_regs*>(&registers), sizeof(registers)};
+bool SetRegs(pid_t tid, const NativeRegs& registers, int* error_number) {
     errno = 0;
-    const long result = ptrace(
-            PTRACE_SETREGSET, tid,
-            reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)), &view);
-    if (result != 0) {
+    if (!WriteNativeRegs(tid, registers)) {
         *error_number = errno;
         return false;
     }
@@ -485,18 +478,18 @@ InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
 
     // Preserve the complete interrupted context. The remote call uses a modified copy;
     // this snapshot is what gets restored after the BRK return marker is hit.
-    user_pt_regs saved_registers{};
+    NativeRegs saved_registers{};
     if (!GetRegs(target_pid, &saved_registers, &error_number)) {
         return bail(InjectCode::RegisterAccessFailed, "get_registers", error_number,
                     "PTRACE_GETREGSET(NT_PRSTATUS) failed");
     }
-    if ((saved_registers.pc & 3u) != 0 || saved_registers.sp == 0) {
+    const uintptr_t saved_pc = RegPc(saved_registers);
+    const uintptr_t saved_sp = RegSp(saved_registers);
+    if ((saved_pc & 1u) != 0 || saved_sp == 0) {
         return bail(InjectCode::RegisterAccessFailed, "validate_registers", EINVAL,
                     "target PC is not instruction-aligned or SP is null");
     }
 
-    const uintptr_t saved_pc = saved_registers.pc;
-    const uintptr_t saved_sp = saved_registers.sp;
     // Build a fake call frame below the interrupted SP. Both addresses are rounded
     // down to 16 bytes for the AArch64 stack alignment rule. The path sits 0x800
     // bytes below the original SP and 0x800 bytes ABOVE the new SP. dlopen grows its
@@ -515,22 +508,37 @@ InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
                     "writable target stack space below SP was not found");
     }
 
-    // ptrace reads/writes eight bytes at a time on arm64, while the instruction
-    // containing saved_pc is four bytes. Use the aligned 8-byte word and select
-    // its low or high 32-bit half. shift is 0 or 32 bits.
+    // The breakpoint replaces the instruction containing saved_pc; the word
+    // handling differs between the fixed-width AArch64 and ARM/Thumb encodings.
+#if defined(__aarch64__)
     const uintptr_t word_address = saved_pc & ~static_cast<uintptr_t>(0x7);
     const unsigned shift = static_cast<unsigned>((saved_pc & 4u) * 8u);
+#else
+    const uintptr_t word_address = saved_pc & ~static_cast<uintptr_t>(0x3);
+#endif
     uint64_t original_word = 0;
     if (!PeekWord(target_pid, word_address, &original_word, &error_number)) {
         return bail(InjectCode::CodePatchFailed, "read_resume_instruction", error_number,
                     "PTRACE_PEEKDATA at original PC failed");
     }
-    // Clear only the halfword slot containing saved_pc and insert BRK #0 there.
-    // The other instruction in the 8-byte word must stay unchanged.
+#if defined(__aarch64__)
     const uint64_t instruction_mask = 0xFFFFFFFFULL << shift;
     const uint64_t patched_word =
             (original_word & ~instruction_mask) |
             (static_cast<uint64_t>(Arm64Brk0) << shift);
+#else
+    const uint32_t original32 = static_cast<uint32_t>(original_word);
+    uint32_t patched32 = original32;
+    const bool thumb = (saved_registers.ARM_cpsr & PSR_T_BIT) != 0;
+    if (thumb) {
+        const unsigned thumbShift = (saved_pc & 2u) != 0 ? 16u : 0u;
+        patched32 = (original32 & ~(0xFFFFu << thumbShift)) |
+                    (static_cast<uint32_t>(ThumbBkpt0) << thumbShift);
+    } else {
+        patched32 = ArmBkpt0;
+    }
+    const uint64_t patched_word = patched32;
+#endif
 
     // Preserve any bytes in the scratch stack area that will be overwritten by the
     // path. They are restored if injection fails before the remote call is dispatched.
@@ -623,12 +631,25 @@ InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
     }
     // Turn the stopped thread into a caller of dlopen(path, RTLD_NOW).
     // Start from the saved snapshot so unrelated registers (including x18) survive.
-    user_pt_regs call_registers = saved_registers;
-    call_registers.regs[0] = scratch;       // x0 = const char* filename
-    call_registers.regs[1] = RTLD_NOW;      // x1 = flags
-    call_registers.regs[30] = saved_pc;     // LR = BRK return marker
-    call_registers.sp = call_sp;            // writable fake stack frame
-    call_registers.pc = target_dlopen;      // next instruction to execute
+    NativeRegs call_registers = saved_registers;
+    SetRegArg(call_registers, 0, scratch);   // filename
+    SetRegArg(call_registers, 1, RTLD_NOW);  // flags
+#if defined(__aarch64__)
+    SetRegLr(call_registers, saved_pc);      // return marker
+#else
+    const bool savedThumb = (saved_registers.ARM_cpsr & PSR_T_BIT) != 0;
+    SetRegLr(call_registers, saved_pc | (savedThumb ? 1u : 0u));
+#endif
+    SetRegSp(call_registers, call_sp);
+#if defined(__aarch64__)
+    SetRegPc(call_registers, target_dlopen);
+#else
+    SetRegPc(call_registers, target_dlopen & ~static_cast<uintptr_t>(1));
+    const bool thumbTarget = (target_dlopen & 1u) != 0;
+    call_registers.ARM_cpsr =
+            (call_registers.ARM_cpsr & ~PSR_T_BIT) |
+            (thumbTarget ? PSR_T_BIT : 0);
+#endif
     if (!SetRegs(target_pid, call_registers, &error_number)) {
         return bail_after_rewrite(InjectCode::RegisterAccessFailed, "set_call_registers",
                                   error_number, "PTRACE_SETREGSET for remote dlopen failed");
@@ -660,7 +681,7 @@ InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
     int status = 0;
     const StopResult call_stop = WaitStop(target_pid, timeout_ms, &status, &error_number);
     if (call_stop == StopResult::Timeout) {
-        user_pt_regs stuck{};
+        NativeRegs stuck{};
         int read_error = 0;
         char detail[320];
         const bool have_regs = GetRegs(target_pid, &stuck, &read_error);
@@ -668,9 +689,9 @@ InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
             std::snprintf(detail, sizeof(detail),
                           "remote dlopen did not return before timeout: "
                           "pc=0x%zx lr=0x%zx sp=0x%zx x0=0x%zx x8=0x%zx",
-                          static_cast<size_t>(stuck.pc), static_cast<size_t>(stuck.regs[30]),
-                          static_cast<size_t>(stuck.sp), static_cast<size_t>(stuck.regs[0]),
-                          static_cast<size_t>(stuck.regs[8]));
+                          static_cast<size_t>(RegPc(stuck)), static_cast<size_t>(RegLr(stuck)),
+                          static_cast<size_t>(RegSp(stuck)), static_cast<size_t>(RegArg(stuck, 0)),
+                          static_cast<size_t>(RegSyscall(stuck)));
         } else {
             std::snprintf(detail, sizeof(detail),
                           "remote dlopen did not return before timeout; GetRegs failed: %s",
@@ -680,7 +701,7 @@ InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
         outcome.code = InjectCode::CallTimeout;
         outcome.error_number = ETIMEDOUT;
         if (have_regs) {
-            outcome.fault_pc = stuck.pc;
+            outcome.fault_pc = RegPc(stuck);
         }
         return outcome;
     }
@@ -709,7 +730,7 @@ InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
     const int stop_signal = WSTOPSIG(status);
     // Fetch the post-call register set: x0 now holds dlopen's return value (the handle),
     // and PC tells us where the BRK was reported.
-    user_pt_regs after_registers{};
+    NativeRegs after_registers{};
     if (!GetRegs(target_pid, &after_registers, &error_number)) {
         InjectOutcome outcome = abort_after_call("cannot read target registers after trap");
         outcome.code = InjectCode::RegisterAccessFailed;
@@ -721,28 +742,34 @@ InjectOutcome InjectPaused(pid_t target_pid, const std::string& library_path,
     // are accepted, but the stop must be SIGTRAP. Any other signal, or a trap at an
     // unrelated PC, is treated as a failure in the remote call and aborts the target.
     const bool at_brk = stop_signal == SIGTRAP &&
-                        (after_registers.pc == saved_pc ||
-                         after_registers.pc == saved_pc + 4);
+#if defined(__aarch64__)
+                        (RegPc(after_registers) == saved_pc ||
+                         RegPc(after_registers) == saved_pc + 4);
+#else
+                        (RegPc(after_registers) == saved_pc ||
+                         RegPc(after_registers) == saved_pc + 2 ||
+                         RegPc(after_registers) == saved_pc + 4);
+#endif
     if (!at_brk) {
         // Preserve the faulting signal and PC in the returned outcome. LR (x30) is
         // included in the text because it helps locate the crashing library.
         char detail[192];
         std::snprintf(detail, sizeof(detail),
                       "remote call stopped off marker: signal=%d pc=0x%zx lr=0x%zx",
-                      stop_signal, static_cast<size_t>(after_registers.pc),
-                      static_cast<size_t>(after_registers.regs[30]));
+                      stop_signal, static_cast<size_t>(RegPc(after_registers)),
+                      static_cast<size_t>(RegLr(after_registers)));
         InjectOutcome outcome = abort_after_call(detail);
         outcome.code = InjectCode::TargetSignal;
         outcome.error_number = 0;
         outcome.signal_number = stop_signal;
-        outcome.fault_pc = after_registers.pc;
+        outcome.fault_pc = RegPc(after_registers);
         outcome.detail += "; symbol " + symbol_detail;
         return outcome;
     }
 
     // System V ABI: integer/pointer return values arrive in x0. dlopen returns an
     // opaque handle on success; zero means it failed before producing a library.
-    const uintptr_t handle = after_registers.regs[0];
+    const uintptr_t handle = RegArg(after_registers, 0);
     // Put the original instruction back before the target can execute at saved_pc.
     // If this write fails, never detach: kill the target via abort_after_call.
     int ignored = 0;

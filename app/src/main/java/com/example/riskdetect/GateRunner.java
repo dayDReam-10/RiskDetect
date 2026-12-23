@@ -24,13 +24,17 @@ final class GateRunner implements Runnable {
     }
 
     private static final String Tag = "RiskDetectGate";
+    private static final String LayerDirectory = "/data/local/tmp/riskdetect";
+    private static final String LayerConfig = LayerDirectory + "/layers.conf";
     private final String packageName;
     private final int uid;
     private final String processName;
     private final String helperPath;
     private final String agentPath;
+    private final String cleanupPath;
+    private final boolean nativeLayer;
+    private final boolean javaLayer;
     private final boolean svc;
-    private final boolean bypass;
     private final Handler mainHandler;
     private final Listener listener;
     private final AtomicBoolean finished = new AtomicBoolean(false);
@@ -38,15 +42,17 @@ final class GateRunner implements Runnable {
     private volatile boolean cancelled;
 
     GateRunner(String packageName, int uid, String processName, String helperPath,
-               String agentPath, boolean svc, boolean bypass,
+               String agentPath, String cleanupPath, boolean nativeLayer, boolean javaLayer, boolean svc,
                Handler mainHandler, Listener listener) {
         this.packageName = packageName;
         this.uid = uid;
         this.processName = processName;
         this.helperPath = helperPath;
         this.agentPath = agentPath;
+        this.cleanupPath = cleanupPath;
+        this.nativeLayer = nativeLayer;
+        this.javaLayer = javaLayer;
         this.svc = svc;
-        this.bypass = bypass;
         this.mainHandler = mainHandler;
         this.listener = listener;
     }
@@ -81,10 +87,13 @@ final class GateRunner implements Runnable {
             return;
         }
 
-        captureMapsBaseline();
         Process helper = null;
         try {
             String command = "am force-stop " + quote(packageName)
+                    + " && mkdir -p " + quote(LayerDirectory)
+                    + " && printf 'native=" + (nativeLayer ? "1" : "0")
+                    + "\\njava=" + (javaLayer ? "1" : "0")
+                    + "\\n' > " + quote(LayerConfig)
                     + " && exec " + quote(helperPath)
                     + " " + uid
                     + " " + quote(processName)
@@ -158,45 +167,26 @@ final class GateRunner implements Runnable {
             if (helper != null && helper.isAlive()) {
                 helper.destroy();
             }
+            clearLayerConfig();
+            AbiSupport.cleanup(cleanupPath);
         }
     }
 
-    private void captureMapsBaseline() {
-        String baseline = "/data/local/tmp/riskdetect_maps.txt";
-        if (!bypass) {
-            try {
-                new ProcessBuilder("su", "-c", "rm -f " + quote(baseline))
-                        .start().waitFor();
-            } catch (Exception e) {
-                Log.w(Tag, "Maps baseline cleanup error", e);
-            }
-            return;
-        }
-        String command = "am force-stop " + quote(packageName)
-                + " && rm -f " + quote(baseline)
-                + " && monkey -p " + quote(packageName)
-                + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"
-                + " && sleep 2"
-                + " && for p in $(pidof " + quote(processName) + "); do "
-                + "cat /proc/$p/maps > " + quote(baseline) + "; break; done"
-                + " && chmod 644 " + quote(baseline)
-                + " && [ -s " + quote(baseline) + " ]";
+    private void clearLayerConfig() {
         try {
-            ProcessBuilder builder = new ProcessBuilder("su", "-c", command);
+            ProcessBuilder builder = new ProcessBuilder("su", "-c",
+                    "rm -f " + quote(LayerConfig));
             builder.redirectErrorStream(true);
-            Process baselineProcess = builder.start();
+            Process cleanup = builder.start();
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                    baselineProcess.getInputStream(), StandardCharsets.UTF_8))) {
+                    cleanup.getInputStream(), StandardCharsets.UTF_8))) {
                 while (reader.readLine() != null) {
                     // Drain output so the root shell cannot block.
                 }
             }
-            int exit = baselineProcess.waitFor();
-            if (exit != 0) {
-                Log.w(Tag, "Maps baseline capture failed, continuing without spoof: " + exit);
-            }
+            cleanup.waitFor();
         } catch (Exception e) {
-            Log.w(Tag, "Maps baseline capture error", e);
+            Log.w(Tag, "Layer config cleanup error", e);
         }
     }
 

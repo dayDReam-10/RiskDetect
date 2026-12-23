@@ -1,6 +1,6 @@
-#include "SpawnGate.h"
-#include "../injector/remote_inject.h"
-#include "SvcMonitor.h"
+#include "agent/hooks/SVC/SVC.h"
+#include "injector/remote_inject.h"
+#include "agent/engine/common/Arch.h"
 
 #include <asm/ptrace.h>
 #include <dirent.h>
@@ -11,6 +11,7 @@
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,9 +31,31 @@
 #include <vector>
 
 namespace riskdetect {
+
+enum class GateResult : int {
+    TargetFound = 0,
+    InvalidArgument = 2,
+    ZygoteNotFound = 3,
+    PtraceFailed = 4,
+    WaitFailed = 5,
+    Timeout = 6,
+    CleanupFailed = 7,
+    InjectFailed = 8,
+};
+
+const char* ToString(GateResult result);
+GateResult RunGate(uid_t targetUid, const std::string& processName,
+                   const std::string& libraryPath, int timeoutMs, bool useSvc);
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+#if defined(__aarch64__)
+constexpr const char* ZygoteName = "zygote64";
+#else
+constexpr const char* ZygoteName = "zygote";
+#endif
 
 // Per-child state for syscall tracing. A zygote child starts in ptrace-stop;
 // awaitingInitialStop tells the event loop that its first stop still needs
@@ -167,7 +191,7 @@ std::string ExpectedComm(const std::string& name) {
 
 // Finds the main zygote64 process. The real zygote is normally a direct child of
 // init (PPid 1); prefer that candidate and fall back to the lowest matching PID.
-pid_t FindZygote64() {
+pid_t FindZygote() {
     DIR* directory = opendir("/proc");
     if (directory == nullptr) {
         return -1;
@@ -181,7 +205,7 @@ pid_t FindZygote64() {
         const pid_t pid = static_cast<pid_t>(std::strtol(entry->d_name, nullptr, 10));
         // ART renames the zygote's main thread, so comm may be "main".
         // The original argv[0] in /proc/<pid>/cmdline remains "zygote64".
-        if (ReadCmdlineName(pid) != "zygote64" && ReadComm(pid) != "zygote64") {
+        if (ReadCmdlineName(pid) != ZygoteName && ReadComm(pid) != ZygoteName) {
             continue;
         }
         if (first == -1 || pid < first) {
@@ -195,15 +219,6 @@ pid_t FindZygote64() {
     }
     closedir(directory);
     return fromInit != -1 ? fromInit : first;
-}
-
-// PTRACE_GETREGSET(NT_PRSTATUS) gives x0..x30, SP, PC and PSTATE for arm64.
-bool GetRegisters(pid_t tid, user_pt_regs* registers) {
-    iovec view{registers, sizeof(*registers)};
-    const long result = ptrace(
-            PTRACE_GETREGSET, tid,
-            reinterpret_cast<void*>(static_cast<uintptr_t>(NT_PRSTATUS)), &view);
-    return result == 0 && view.iov_len == sizeof(*registers);
 }
 
 // ptrace encodes a stop event in the upper 16 bits of waitpid's status.
@@ -425,12 +440,12 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
 
     // The name compared after PR_SET_NAME is what Zygote will put in Linux comm.
     const std::string expectedComm = ExpectedComm(processName);
-    const pid_t zygotePid = FindZygote64();
+    const pid_t zygotePid = FindZygote();
     if (zygotePid <= 0) {
-        Log("zygote64 not found");
+        Log("%s not found", ZygoteName);
         return GateResult::ZygoteNotFound;
     }
-    Log("zygote64 pid=%d", zygotePid);
+    Log("%s pid=%d", ZygoteName, zygotePid);
 
     // SEIZE does not stop zygote. Passing the option bitmap here arms fork-event
     // reporting on the running tracee; SETOPTIONS would require a ptrace stop.
@@ -543,9 +558,9 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
         // from a real SIGTRAP delivered to the tracee.
         const int signalNumber = WSTOPSIG(status);
         if (signalNumber == (SIGTRAP | 0x80)) {
-            user_pt_regs registers{};
-            if (!GetRegisters(tid, &registers)) {
-                Log("pid=%d PTRACE_GETREGSET failed: %s", tid, std::strerror(errno));
+            NativeRegs registers{};
+            if (!ReadNativeRegs(tid, &registers)) {
+                Log("pid=%d read registers failed: %s", tid, std::strerror(errno));
                 ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
                 children.erase(tid);
                 continue;
@@ -556,9 +571,9 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                 if (useSvc) {
                     ReplaceSeccompInstall(tid, &registers);
                 }
-                child.lastSyscall = static_cast<long>(registers.regs[8]);
+                child.lastSyscall = static_cast<long>(RegSyscall(registers));
                 child.checkNameOnExit = child.lastSyscall == __NR_prctl &&
-                                        registers.regs[0] == PR_SET_NAME;
+                                        RegArg(registers, 0) == PR_SET_NAME;
             } else {
                 // Exit stop: the syscall has completed. Results are in x0, and
                 // credentials/comm now describe the post-syscall state.
@@ -574,7 +589,7 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                 }
                 // After a successful setresuid, the effective UID is final. Release
                 // unrelated zygote children here instead of tracing them further.
-                if (child.lastSyscall == __NR_setresuid && registers.regs[0] == 0) {
+                if (child.lastSyscall == __NR_setresuid && RegArg(registers, 0) == 0) {
                     uid_t currentUid = 0;
                     if (ReadStatus(tid, &currentUid, nullptr, nullptr)) {
                         if (currentUid != targetUid) {
@@ -603,7 +618,7 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
                     uid_t currentUid = 0;
                     int seccomp = -1;
                     const std::string comm = ReadComm(tid);
-                    if (registers.regs[0] == 0 && ReadStatus(tid, &currentUid, &seccomp, nullptr) &&
+                    if (RegArg(registers, 0) == 0 && ReadStatus(tid, &currentUid, &seccomp, nullptr) &&
                         currentUid == targetUid && comm == expectedComm) {
                         // Keep this thread stopped and leave the loop. The caller can
                         // now hand the same tracee to InjectPaused without re-attaching.
@@ -743,3 +758,75 @@ GateResult RunGate(uid_t targetUid, const std::string& processName,
 }
 
 }  // namespace riskdetect
+
+
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+// Prints the accepted forms when validation fails.
+void PrintUsage() {
+    std::fprintf(stderr,
+                 "usage: spawn_gate <uid> <process-name> <library-path> "
+                 "[--svc]\n");
+}
+// Strict unsigned decimal parser used for the UID.
+// The whole string must be numeric and the result must fit maxValue.
+bool GetNumber(const char* text, unsigned long long maxValue, unsigned long long* value) {
+    if (text == nullptr || *text == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || parsed > maxValue) {
+        return false;
+    }
+    *value = parsed;
+    return true;
+}
+
+}  // namespace
+
+// Command-line entry point:
+//   spawn_gate <uid> <process-name> <library-path> [--svc]
+// It prints timing and stage lines to stdout and exits with GateResult as the code.
+int main(int argc, char** argv) {
+    if (argc < 4) {
+        PrintUsage();
+        return static_cast<int>(riskdetect::GateResult::InvalidArgument);
+    }
+    unsigned long long uid = 0;
+    if (!GetNumber(argv[1], UINT_MAX, &uid)) {
+        PrintUsage();
+        return static_cast<int>(riskdetect::GateResult::InvalidArgument);
+    }
+    // Fixed gate budget: target fork capture plus remote dlopen.
+    constexpr int timeoutMs = 8000;
+    bool useSvc = false;
+    for (int i = 4; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--svc") == 0) {
+            useSvc = true;
+            continue;
+        }
+        PrintUsage();
+        return static_cast<int>(riskdetect::GateResult::InvalidArgument);
+    }
+
+    if (argv[2][0] == '\0' || argv[3][0] != '/') {
+        PrintUsage();
+        return static_cast<int>(riskdetect::GateResult::InvalidArgument);
+    }
+
+    // The timeout covers both waiting for the forked target and the remote dlopen.
+    const riskdetect::GateResult result = riskdetect::RunGate(
+            static_cast<uid_t>(uid), argv[2], argv[3], timeoutMs, useSvc);
+    std::fprintf(stdout, "RESULT=%s code=%d\n", riskdetect::ToString(result),
+                 static_cast<int>(result));
+    std::fflush(stdout);
+    return static_cast<int>(result);
+}

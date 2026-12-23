@@ -1,4 +1,4 @@
-#include "InlineHook.h"
+#include "agent/engine/common/InlineHook.h"
 
 #include <android/log.h>
 #include <sys/mman.h>
@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__aarch64__)
 namespace {
 
 const char* Tag = "RiskDetectHook";
@@ -150,3 +151,76 @@ bool InstallInlineHook(void* target, void* replacement, void** original) {
     *original = memory;
     return true;
 }
+#else
+const char* Tag = "RiskDetectHook";
+
+bool InstallInlineHook(void* target, void* replacement, void** original) {
+    if (target == nullptr || replacement == nullptr || original == nullptr) {
+        return false;
+    }
+    const uintptr_t rawTarget = reinterpret_cast<uintptr_t>(target);
+    if ((rawTarget & 1u) != 0 || (rawTarget & 3u) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, Tag,
+                            "unsupported arm target mode/alignment %p", target);
+        return false;
+    }
+    uint32_t saved[2] = {};
+    std::memcpy(saved, reinterpret_cast<const void*>(rawTarget), sizeof(saved));
+    const auto isPcRelative = [](uint32_t instruction) {
+        // Reject ARM branches and PC-relative data loads in the stolen prologue.
+        return (instruction & 0x0E000000u) == 0x0A000000u ||
+               (instruction & 0x0E000000u) == 0x0A000000u ||
+               (instruction & 0x0E000000u) == 0x04000000u ||
+               (instruction & 0x0E000000u) == 0x08000000u;
+    };
+    if (isPcRelative(saved[0]) || isPcRelative(saved[1])) {
+        __android_log_print(ANDROID_LOG_ERROR, Tag,
+                            "unsupported arm PC-relative prologue at %p", target);
+        return false;
+    }
+    const long pageSizeValue = sysconf(_SC_PAGESIZE);
+    if (pageSizeValue <= 0) {
+        return false;
+    }
+    const size_t pageSize = static_cast<size_t>(pageSizeValue);
+    void* memory = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) {
+        __android_log_print(ANDROID_LOG_ERROR, Tag,
+                            "arm trampoline mmap failed: %d", errno);
+        return false;
+    }
+    uint32_t trampoline[4] = {
+            saved[0], saved[1],
+            // LDR PC, [PC, #-4] loads the destination word at trampoline+12.
+            0xE51FF004u, static_cast<uint32_t>(rawTarget + 8)};
+    std::memcpy(memory, trampoline, sizeof(trampoline));
+    __builtin___clear_cache(static_cast<char*>(memory),
+                             static_cast<char*>(memory) + sizeof(trampoline));
+    if (mprotect(memory, pageSize, PROT_READ | PROT_EXEC) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, Tag,
+                            "arm trampoline mprotect failed: %d", errno);
+        munmap(memory, pageSize);
+        return false;
+    }
+    const uintptr_t pageStart = rawTarget & ~(static_cast<uintptr_t>(pageSize) - 1);
+    const size_t patchSize = static_cast<size_t>((rawTarget + sizeof(saved) + pageSize - 1) &
+                                                  ~(static_cast<uintptr_t>(pageSize) - 1)) -
+                             static_cast<size_t>(pageStart);
+    if (mprotect(reinterpret_cast<void*>(pageStart), patchSize,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        __android_log_print(ANDROID_LOG_ERROR, Tag,
+                            "arm target mprotect failed: %d", errno);
+        munmap(memory, pageSize);
+        return false;
+    }
+    const uintptr_t replacementAddress = reinterpret_cast<uintptr_t>(replacement);
+    uint32_t patch[2] = {0xE51FF004u, static_cast<uint32_t>(replacementAddress)};
+    std::memcpy(reinterpret_cast<void*>(rawTarget), patch, sizeof(patch));
+    __builtin___clear_cache(reinterpret_cast<char*>(rawTarget),
+                             reinterpret_cast<char*>(rawTarget) + sizeof(patch));
+    mprotect(reinterpret_cast<void*>(pageStart), patchSize, PROT_READ | PROT_EXEC);
+    *original = memory;
+    return true;
+}
+#endif

@@ -4,12 +4,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class ReportItem {
-    final String type;
-    final String layer;
-    final String status;
+    String type;
+    String layer;
+    String status;
     final String location;
-    final String path;
-    final String operation;
+    String path;
+    String operation;
     final long pid;
     final long tid;
     final long timestamp;
@@ -32,6 +32,19 @@ final class ReportItem {
     }
 
     String key() {
-        return type + "|" + layer + "|" + status + "|" + location + "|" + path + "|" + operation;
+        return location;
+    }
+
+    void mergeFrom(ReportItem item) {
+        type = item.type;
+        layer = item.layer;
+        status = item.status;
+        path = item.path;
+        operation = item.operation;
+        times = item.times;
+        if (!item.stack.isEmpty()) {
+            stack.clear();
+            stack.addAll(item.stack);
+        }
     }
 }
